@@ -11,6 +11,7 @@ import * as inc from './incoming'
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T
 const at = (p: string) => new URL(p, document.baseURI).href
+declare const __BUILD__: string
 const pref = (k: string, d: string) => localStorage.getItem('dwg.' + k) ?? d
 const keep = (k: string, v: string) => localStorage.setItem('dwg.' + k, v)
 const say = (s: string) => { $('msg').querySelector('p')!.textContent = s; $<HTMLDialogElement>('msg').showModal() }
@@ -105,7 +106,7 @@ $<HTMLInputElement>('file').onchange = async e => {
   buf ? await open(f.name, buf) : say('手机没能读出这个文件。\n如果它还在云端，请先在「文件」里点一下让它下载完，再打开。')
   i.value = ''
 }
-const NOPE = '剪贴板里没有图纸。\n\n先在微信里点开图纸，选「用其他应用打开」，再点「DWG看图全屏」，然后回到这里粘贴。'
+const NOPE = '剪贴板里没有图纸。\n\n先在微信里点开图纸，选「用其他应用打开」，再点「DWG看图全屏」，然后回到这里粘贴。\n\n（版本 ' + __BUILD__ + '）'
 const canPaste = !!navigator.clipboard?.readText
 $('paste').hidden = !canPaste
 $('paste').onclick = $('again').onclick = async () => {
@@ -122,7 +123,7 @@ if (canPaste && (matchMedia('(display-mode: standalone)').matches || (navigator 
 addEventListener('paste', async e => { if ((e.target as HTMLElement).tagName === 'TEXTAREA') return; e.preventDefault(); const g = await inc.fromTransfer(e.clipboardData); g ? open(g.name, g.buf) : say(NOPE) })
 addEventListener('dragover', e => e.preventDefault())
 addEventListener('drop', async e => { e.preventDefault(); const g = await inc.fromTransfer(e.dataTransfer); if (g) open(g.name, g.buf) })
-$('home').onclick = async () => { $('again').hidden = true; await flush(); await recents(); $('welcome').hidden = false }
+$('home').onclick = async () => { $('again').hidden = true; await flush(); await recents(); $('welcome').hidden = false; settle() }
 async function recents() {
   const l = await store.list().catch(() => [])
   ;(document.querySelector('#welcome h2') as HTMLElement).hidden = !l.length
@@ -324,7 +325,30 @@ else if (next) {
   $('busy').hidden = false
   Promise.all([store.get(next), store.data(next)]).then(([r, buf]) => { if (r && buf) return open(r.name, buf); $('busy').hidden = true })
 } else if (broke) say(`上次打开「${broke}」时手机内存不够，页面被系统关掉了。\n关掉其他 App 再试一次。`)
-if ('serviceWorker' in navigator)
-  navigator.serviceWorker.register('./sw.js').then(() => navigator.serviceWorker.ready).then(() => { $('ready').textContent = '已存到手机，没网也能用。图纸只留在这台手机里。' }).catch(() => {})
+// ---------- 自动更新：回到前台就查，下好后等停在首页时换上，不打断正在看的图 ----------
+$('ver').textContent = '版本 ' + __BUILD__
+const sw = navigator.serviceWorker, idle = () => !$('welcome').hidden && $('busy').hidden && !($('msg') as HTMLDialogElement).open
+let reg: ServiceWorkerRegistration | undefined, swap = false, checked = 0
+const had = !!sw?.controller
+function settle() { if (reg?.waiting && idle()) { swap = true; $('ready').textContent = '正在换上新版…'; reg.waiting.postMessage('go') } }
+function watch(w: ServiceWorker | null) {
+  if (!w) return
+  if (had) $('ready').textContent = '正在下载新版…'
+  w.addEventListener('statechange', () => { if (w.state === 'installed') had ? settle() : 0; if (w.state === 'redundant' && had && !swap) $('ready').textContent = '新版没下完，下次打开再试。' })
+}
+async function check(byHand = false) {
+  if (!reg || (!byHand && Date.now() - checked < 20000)) return
+  checked = Date.now(); if (byHand) $('ready').textContent = '正在检查…'
+  try { await reg.update() } catch { if (byHand) $('ready').textContent = '现在连不上网，下次再查。'; return }
+  if (reg.waiting) settle(); else if (byHand && !reg.installing) $('ready').textContent = '已经是最新版。'
+}
+if (sw) {
+  sw.addEventListener('controllerchange', () => { if (swap) location.reload() })
+  sw.register('./sw.js').then(r => { reg = r; checked = Date.now(); watch(r.installing); r.addEventListener('updatefound', () => watch(r.installing)); settle(); return sw.ready })
+    .then(() => { if (!reg!.installing && !swap) $('ready').textContent = '已存到手机，没网也能用。图纸只留在这台手机里。' }).catch(() => {})
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) check() })
+  addEventListener('pageshow', e => { if (e.persisted) check() })
+  $('ver').onclick = () => check(true)
+}
 navigator.storage?.persist?.()
 Object.assign(window as any, { lab: { cad, open, goLayout, layouts, setTool, fit, area, look, snapAt, M, inc, missed: () => cad.curView.missedData }, labReady: true })

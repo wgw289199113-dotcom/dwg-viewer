@@ -35,3 +35,5 @@ dialog{color:inherit;background:#1c1c1e;border:1px solid var(--line);border-radi
 }
 @media (orientation:landscape) and (max-height:430px){#tools button span{display:none}#tools button{flex-basis:46px}}
 .ml-floating-input,.ml-desktop-session-accessory,.ml-draw-style-toolbar,.ml-ucs-icon,[class^="ml-ccl-"],[class*=" ml-ccl-"]{display:none!important}
+
+#ver{display:block;padding:10px 0;color:var(--sub);font-size:13px}

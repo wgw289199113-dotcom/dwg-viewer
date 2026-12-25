@@ -117,12 +117,16 @@ const offline = {
     writeFileSync(w, b)
     const walk = (d: string) => { for (const f of readdirSync(join(out, d))) { const p = d ? d + '/' + f : f; statSync(join(out, p)).isDirectory() ? walk(p) : p !== 'sw.js' && !p.endsWith('OFL.txt') && all.push(p) } }
     walk('')
-    const h = createHash('sha256'); all.sort().forEach(f => h.update(f).update(readFileSync(join(out, f))))
-    writeFileSync(join(out, 'sw.js'), readFileSync(resolve(__dirname, 'tools/sw.js'), 'utf8').replace('__VER__', h.digest('hex').slice(0, 12)).replace('__LIST__', JSON.stringify(['./', ...all.map(f => './' + f)])))
+    const list: Record<string, string> = {}
+    for (const f of all.sort()) list['./' + f] = createHash('sha256').update(readFileSync(join(out, f))).digest('hex')
+    list['./'] = list['./index.html']
+    const text = JSON.stringify(list)
+    writeFileSync(join(out, 'sw.js'), readFileSync(resolve(__dirname, 'tools/sw.js'), 'utf8').replace('__VER__', createHash('sha256').update(text).digest('hex').slice(0, 12)).replace('__LIST__', () => text))
   }
 }
 export default defineConfig({
   cacheDir: resolve(__dirname, '.vite'),
+  define: { __BUILD__: JSON.stringify(process.env.BUILD || new Date().toLocaleString('zh-CN', { timeZone: 'America/Los_Angeles', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false })) },
   root: resolve(__dirname, 'viewer'),
   base: './',
   resolve: { alias: examplePeerPackageAliases(__dirname) },
