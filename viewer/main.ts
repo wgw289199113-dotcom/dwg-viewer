@@ -105,17 +105,24 @@ $<HTMLInputElement>('file').onchange = async e => {
   buf ? await open(f.name, buf) : say('手机没能读出这个文件。\n如果它还在云端，请先在「文件」里点一下让它下载完，再打开。')
   i.value = ''
 }
-const NOPE = '剪贴板里没有图纸。\n\n先在微信里点开图纸，选「用其他应用打开」，再点「送到DWG看图」，然后回到这里粘贴。'
-$('paste').hidden = !navigator.clipboard?.readText
-$('paste').onclick = async () => {
-  let g: inc.Got | null = null
-  try { g = await inc.fromClipboard() } catch { return }
-  g ? await open(g.name, g.buf) : say(NOPE)
+const NOPE = '剪贴板里没有图纸。\n\n先在微信里点开图纸，选「用其他应用打开」，再点「DWG看图全屏」，然后回到这里粘贴。'
+const canPaste = !!navigator.clipboard?.readText
+$('paste').hidden = !canPaste
+$('paste').onclick = $('again').onclick = async () => {
+  $('again').hidden = true
+  let r: Awaited<ReturnType<typeof inc.fromClipboard>>
+  try { r = await inc.fromClipboard() } catch { return }
+  r.got ? await open(r.got.name, r.got.buf) : say(r.size > 5000 ? `剪贴板里的图纸不完整（${Math.round(r.size / 1000)} KB），请从微信再送一次。` : NOPE)
+}
+// 桌面图标打开时，从微信跳回来可能还停在上一张图：给一个打开新图的按钮，动一下图就收起
+if (canPaste && (matchMedia('(display-mode: standalone)').matches || (navigator as any).standalone)) {
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) $('again').hidden = !opened || !$('welcome').hidden })
+  $('stage').addEventListener('pointerdown', () => { $('again').hidden = true }, true)
 }
 addEventListener('paste', async e => { if ((e.target as HTMLElement).tagName === 'TEXTAREA') return; e.preventDefault(); const g = await inc.fromTransfer(e.clipboardData); g ? open(g.name, g.buf) : say(NOPE) })
 addEventListener('dragover', e => e.preventDefault())
 addEventListener('drop', async e => { e.preventDefault(); const g = await inc.fromTransfer(e.dataTransfer); if (g) open(g.name, g.buf) })
-$('home').onclick = async () => { await flush(); await recents(); $('welcome').hidden = false }
+$('home').onclick = async () => { $('again').hidden = true; await flush(); await recents(); $('welcome').hidden = false }
 async function recents() {
   const l = await store.list().catch(() => [])
   ;(document.querySelector('#welcome h2') as HTMLElement).hidden = !l.length
@@ -189,8 +196,6 @@ let resolver: any = null, resolverView: any = null
 function snapAt(s: P, from?: P): { p: P; type: string } {
   const v = cad.curView, w = v.screenToWorld(s)
   if (resolverView !== v) { resolver = new AcEdOsnapResolver(v as any); resolverView = v }
-  // 靠近布局视口边框时，引擎只认边框、不认里面的线；这里不用选边框，关掉
-  for (const p of (v as any).activeLayoutView?.viewportViews ?? []) p.isNearPaperBorder = () => false
   try {
     const r = resolver.resolve({ cursorWcs: w, lastPoint: from ? { ...from, z: 0 } : undefined, hitRadiusPx: 18 })
     if (r) return { p: { x: r.x, y: r.y }, type: MODE[r.type] ?? '吸附' }

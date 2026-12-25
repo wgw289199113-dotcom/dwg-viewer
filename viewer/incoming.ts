@@ -10,16 +10,18 @@ export function isDrawing(buf: ArrayBuffer, name = '') {
 }
 export function decode(text: string): Got | null {
   let body = text.trim(), name = '微信图纸.dwg'
-  const nl = body.indexOf('\n')
-  if (nl > 0 && nl < 300 && /\.(dwg|dxf)\s*$/i.test(body.slice(0, nl))) { name = body.slice(0, nl).trim().split(/[\\/]/).pop()!; body = body.slice(nl + 1) }
+  // 第一行是文件名。iPhone 的快捷指令给的名字常常不带 .dwg，不能靠后缀认；Base64 换行时第一行不会这么短、也很少带别的字符
+  const nl = body.indexOf('\n'), first = body.slice(0, Math.max(nl, 0)).trim()
+  if (first && first.length < 300 && (/\.(dwg|dxf)$/i.test(first) || !/^(data:|QUMx|[A-Za-z0-9+/]{60,}$)/.test(first))) { name = first.split(/[\\/]/).pop()!; if (!/\.(dwg|dxf)$/i.test(name)) name += '.dwg'; body = body.slice(nl + 1) }
   body = body.replace(/^data:[^,]{0,80};base64,/, '')
   if (/\s/.test(body)) body = body.replace(/\s+/g, '')
-  if (body.length < 128 || body.length % 4 || !/^[A-Za-z0-9+/]+$/.test(body.slice(0, 4096))) return null
+  if (body.length < 128 || body.length % 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(body.slice(0, 4096))) return null
   const pad = body.endsWith('==') ? 2 : body.endsWith('=') ? 1 : 0, out = new Uint8Array(body.length / 4 * 3 - pad)
   try {
     // 分段解，避免大图一次占两份内存
     for (let i = 0, o = 0; i < body.length; i += 262144) { const s = atob(body.slice(i, i + 262144)); for (let k = 0; k < s.length; k++) out[o++] = s.charCodeAt(k) }
   } catch { return null }
+  if (!isDrawing(out.buffer, name) && isDrawing(out.buffer, 'x.dxf')) name = name.replace(/\.dwg$/i, '') + '.dxf'
   return isDrawing(out.buffer, name) ? { name, buf: out.buffer } : null
 }
 /** Safari 偶尔第一次读文件会报「找不到」，隔一会儿再读就好 */
@@ -31,7 +33,8 @@ export async function fromTransfer(dt: DataTransfer | null): Promise<Got | null>
   for (const f of [...(dt?.files ?? [])]) { const buf = await read(f); if (buf && isDrawing(buf, f.name)) return { name: f.name || '微信图纸.dwg', buf } }
   return decode(dt?.getData('text/plain') ?? '')
 }
-export const fromClipboard = async () => decode(await navigator.clipboard.readText())
+/** 有内容但认不出来时，回报长度，好分清是没有图纸还是没传完整 */
+export const fromClipboard = async () => { const t = await navigator.clipboard.readText(); return { got: decode(t), size: t.length } }
 /** 快捷指令把图纸直接放在网址 # 后面：#n=文件名&b=Base64。# 后面的内容只留在手机里，浏览器不会发给网站 */
 export function fromHash(): Got | null | undefined {
   const m = /^#n=([^&]*)&b=/.exec(location.hash)

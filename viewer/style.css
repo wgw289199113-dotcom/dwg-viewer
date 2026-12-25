@@ -15,6 +15,7 @@ button svg{width:24px;height:24px;display:block}
 #tools{position:absolute;left:var(--l);right:var(--r);bottom:var(--b);height:62px;display:flex;justify-content:space-around;align-items:center;padding:0 4px}
 #tools i{width:1px;height:28px;background:var(--line)}#tools button{flex:1;max-width:84px;height:54px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;border-radius:12px;font-size:12px}#tools .on{background:var(--ink);color:#1d1d1f}
 #hint{position:absolute;left:50%;transform:translateX(-50%);bottom:calc(var(--b) + 74px);padding:7px 14px;border-radius:10px;background:var(--panel);font-size:14px;pointer-events:none;white-space:nowrap}#hint:empty{display:none}
+#again{position:absolute;left:50%;transform:translateX(-50%);top:calc(var(--t,0px) + 64px);height:48px;padding:0 22px;border-radius:14px;background:#f5f5f7;color:#1d1d1f;font-size:16px;font-weight:600;white-space:nowrap;z-index:3}
 #del{position:absolute;right:calc(var(--r) + 14px);bottom:calc(var(--b) + 76px);height:44px;padding:0 20px;border-radius:12px;background:#ff453a;color:#fff;font-weight:600}
 #welcome{position:absolute;inset:0;background:#000;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:calc(var(--t) + 28px) calc(var(--r) + 24px) calc(var(--b) + 24px) calc(var(--l) + 24px);touch-action:pan-y}
 #welcome .in{max-width:460px;margin:0 auto;display:flex;flex-direction:column;gap:12px}

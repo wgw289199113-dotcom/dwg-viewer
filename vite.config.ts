@@ -54,17 +54,57 @@ const fixColors = [
     ['re + De++ * fa', 're + ((n) => 0.95 * n / (n + 16))(De++)', 1],
     ['y = ya(g) ?? 0;', 'y = (ya(g) ?? -0.97) + 0.97;', 1]
   ]),
+  // 填充只画正面：镜像过的图块里再套图块时，正反算错，填充整块不见。平面图两面都画即可
+  patch('fix-mirrored-fills', /three-renderer\/dist\/index\.js$/, [
+    ['s = r === "back" ? h.BackSide : h.FrontSide, a = this.resolveMaterialRgb', 's = h.DoubleSide, a = this.resolveMaterialRgb', 1]
+  ]),
+  // 多行文字按「看得见的字」对齐，开头或结尾的空行会被吃掉，整段字移位、和别的字叠在一起。
+  // 第一行字顶固定在 0；最后一行是空行时，底边算到空行为止
+  patch('fix-blank-text-lines', /mtext-renderer\/dist\/index\.js$/, [
+    ['(p = s.isEmpty() ? 0 : s.max.y, h = p - l);', '(p = s.isEmpty() ? 0 : s.max.y, h = p - l, a.hasLine && !s.isEmpty() && (p = Math.max(p, 0), h >= a.minY - a.baselineY && (h = a.minY)));', 1]
+  ]),
+  // 加宽字距：AutoCAD 每个字多出来的是「字体平均字宽」的若干倍，原来用的是字高，越往后越偏
+  patch('fix-text-tracking', /mtext-renderer\/dist\/index\.js$/, [
+    ['return s + (i - 1) * this.currentLayoutFontSize * r / a;', `const f = this.fontManager.loadedFontMap.get(String(this.currentFont).toLowerCase())?.opentypeFont, w = f?.tables?.os2?.xAvgCharWidth / f?.unitsPerEm;
+    return s + (i - 1) * this.currentLayoutFontSize * r * (w > 0 ? w * a : 1 / a);`, 1]
+  ]),
+  // 居中的文字：每段第一行要从「首行缩进」的位置算可用宽度，开头的空格也占位置
+  patch('fix-centered-first-line', /mtext-renderer\/dist\/index\.js$/, [
+    ['this._currentIndent = 0, this._currentLeftMargin = 0,', 'this._follow = !1, this._currentIndent = 0, this._currentLeftMargin = 0,', 2],
+    ['this._maxFontSize = 0, this._maxLayoutFontSize = 0, this._lineHasRenderableChar = !1;', 'this._maxFontSize = 0, this._maxLayoutFontSize = 0, this._lineHasRenderableChar = !1, this._follow = !0;', 1],
+    ['this.advanceToNextLine(!1), this._hOffset = this._currentIndent;', 'this.advanceToNextLine(!1), this._hOffset = this._currentIndent, this._follow = !1;', 1],
+    ['this._currentLeftMargin + (this.maxLineWidth - s.x) / 2 - r.min.x', `this._currentLeftMargin + (this._follow ? (this.maxLineWidth - s.x) / 2 - r.min.x : ((k) => (this.maxLineWidth + k) / 2 - ((r.min.x - k > 0.2 * this.currentFontSize ? k : r.min.x) + r.max.x) / 2)(this._currentIndent))`, 1]
+  ]),
+  // 布局页里靠近视口边框时，引擎只认边框、不认里面的线，端点吸不上，量出来会偏
+  patch('fix-snap-near-viewport-border', /cad-simple-viewer\/dist\/cad-simple-viewer-index-Dn5_Mw6G\.js$/, [
+    ['k.containsPaperPoint(e) && !k.isNearPaperBorder(e, u) &&', 'k.containsPaperPoint(e) &&', 1]
+  ]),
   // 真彩色的「最接近色号」刚好是 7 时，上游会当成黑白自动色，浅色块变黑块
   patch('fix-near-white', /AcDbEntitiyConverter\.js$/, [
     ['entity.color == null || entity.colorIndex === 7', 'entity.color == null || (entity.colorIndex === 7 && [0, 0xffffff].includes(entity.color & 0xffffff))', 1]
   ])
 ]
+// 有的图里几个图块都没有名字，按名字找会全部画成同一个。没名字的用编号当名字
+const fixWorker = (code: string) => {
+  for (const [from, to] of [
+    // 「面域」「实体」的形状没取到时，自己从文件里取
+    ['_=i.dwg_read_data(r,e);', '_=(__sab.open(r),i.dwg_read_data(r,e));'],
+    ['catch{}else f&&(P.data=_.UTF8ToString(f));if(g){', 'catch{}else f&&(P.data=_.UTF8ToString(f));P.sabBytes||P.data||(P.sabBytes=__sab.get(i.handle));if(g){'],
+    ['s.name&&(_.name=s.name);const l=e.dwg_dynapi_entity_data(t,"num_owned")', '_.name=s.name||_.name||"NONAME_"+_.handle;const l=e.dwg_dynapi_entity_data(t,"num_owned")'],
+    ['_||(_=e.dwg_dynapi_entity_data(t,"block_name"));const l=e.dwg_dynapi_entity_data(t,"ins_pt")', '_||(_=e.dwg_dynapi_entity_data(t,"block_name")||(s?"NONAME_"+e.dwg_ref_get_id(s):""));const l=e.dwg_dynapi_entity_data(t,"ins_pt")']
+  ]) {
+    if (code.split(from).length !== 2) throw new Error('读图程序变了，修正没有生效')
+    code = code.replace(from, () => to)
+  }
+  return readFileSync(new URL('./viewer/sab.js', import.meta.url), 'utf8') + code
+}
 // 离线用：把全部文件列进 sw.js，内容一变版本号就变
 const offline = {
   name: 'offline',
   closeBundle() {
     const out = resolve(__dirname, 'dist'), all: string[] = []
     for (const f of ['cad-simple-viewer/dist/mtext-renderer-worker.js', 'libredwg-converter/dist/libredwg-parser-worker.js', 'libredwg-converter/dist/libredwg-web.wasm']) copyFileSync(pkg(f), join(out, 'assets', f.split('/').pop()!))
+    const pw = join(out, 'assets/libredwg-parser-worker.js'); writeFileSync(pw, fixWorker(readFileSync(pw, 'utf8')))
     // 解析器一启动就要 1 GB 内存，手机会因此闪退；改成先要 64 MB，不够再自动加
     const w = join(out, 'assets/libredwg-web.wasm'), b = readFileSync(w), leb = (i: number) => { let r = 0, s = 0, x; do { x = b[i++]; r |= (x & 127) << s; s += 7 } while (x > 127); return [r, i] }
     let hit = false
