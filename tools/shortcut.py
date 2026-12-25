@@ -4,9 +4,10 @@ import hashlib, plistlib, sys, uuid
 from pathlib import Path
 from urllib.request import Request, urlopen
 SITE='https://wgw289199113-dotcom.github.io/dwg-viewer/'
-NAME='用DWG看图打开'
-OUT=Path(__file__).resolve().parents[1]/'viewer/public/open-dwg.shortcut'
-uid=lambda t:str(uuid.uuid5(uuid.NAMESPACE_URL,'urn:dwg-phone:v1:'+t)).upper()
+FULL='--full' in sys.argv  # 全屏试用版：webapp:// 前缀让系统打开主屏幕上的图标，不进 Safari（苹果没有公开说明，要真机验证）
+NAME='DWG看图全屏' if FULL else '用DWG看图打开'
+OUT=Path(__file__).resolve().parents[1]/'viewer/public'/('open-dwg-full.shortcut' if FULL else 'open-dwg.shortcut')
+uid=lambda t:str(uuid.uuid5(uuid.NAMESPACE_URL,'urn:dwg-phone:v1:'+('full:' if FULL else '')+t)).upper()
 act=lambda k,t,**p:dict(WFWorkflowActionIdentifier='is.workflow.actions.'+k,WFWorkflowActionParameters=dict(UUID=uid(t),**p))
 att=lambda v:dict(WFSerializationType='WFTextTokenAttachment',Value=v)
 ref=lambda t,l:att(dict(Type='ActionOutput',OutputUUID=uid(t),OutputName=l))
@@ -25,7 +26,7 @@ actions=[
     # 备用：万一图太大网址带不动，打开网页后点「粘贴」也能看。只留在本机，不同步到别的设备
     act('gettext','packet',WFTextActionText=rich(ref('name','Name'),'\n',b64)),
     act('setclipboard','clip',WFInput=ref('packet','Text'),WFLocalOnly=True),
-    act('url','url',WFURLActionURL=rich(SITE+'#n=',ref('enc','URL Encoded Text'),'&b=',b64)),
+    act('url','url',WFURLActionURL=rich(('webapp://' if FULL else '')+SITE+'#n=',ref('enc','URL Encoded Text'),'&b=',b64)),
     act('openurl','open',WFInput=ref('url','URL'))]
 flow={'WFWorkflowName':NAME,'WFWorkflowTypes':['ActionExtension'],'WFWorkflowHasShortcutInputVariables':True,
     'WFWorkflowInputContentItemClasses':['WFGenericFileContentItem'],'WFWorkflowOutputContentItemClasses':[],'WFWorkflowImportQuestions':[],
