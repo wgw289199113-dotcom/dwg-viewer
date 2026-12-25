@@ -48,6 +48,12 @@ const fixColors = [
     ['const t = (o >> 16 & 255) / 255, i = (o >> 8 & 255) / 255, n = (o & 255) / 255, r = new Float32Array', `const t = ${lin('o >> 16 & 255')}, i = ${lin('o >> 8 & 255')}, n = ${lin('o & 255')}, r = new Float32Array`, 1],
     ['const n = (i >> 16 & 255) / 255, r = (i >> 8 & 255) / 255, s = (i & 255) / 255, a = e + t;', `const n = ${lin('i >> 16 & 255')}, r = ${lin('i >> 8 & 255')}, s = ${lin('i & 255')}, a = e + t;`, 1]
   ]),
+  // 文字底色和它自己的字深度几乎一样，显卡分不出前后，字会被自己的底色盖住。
+  // 同一个对象内部拉开层次（先画的在下），字放在该对象最上面；始终不超过下一个对象
+  patch('fix-text-under-own-mask', /three-renderer\/dist\/index\.js$/, [
+    ['re + De++ * fa', 're + ((n) => 0.95 * n / (n + 16))(De++)', 1],
+    ['y = ya(g) ?? 0;', 'y = (ya(g) ?? -0.97) + 0.97;', 1]
+  ]),
   // 真彩色的「最接近色号」刚好是 7 时，上游会当成黑白自动色，浅色块变黑块
   patch('fix-near-white', /AcDbEntitiyConverter\.js$/, [
     ['entity.color == null || entity.colorIndex === 7', 'entity.color == null || (entity.colorIndex === 7 && [0, 0xffffff].includes(entity.color & 0xffffff))', 1]

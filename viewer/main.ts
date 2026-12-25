@@ -189,6 +189,8 @@ let resolver: any = null, resolverView: any = null
 function snapAt(s: P, from?: P): { p: P; type: string } {
   const v = cad.curView, w = v.screenToWorld(s)
   if (resolverView !== v) { resolver = new AcEdOsnapResolver(v as any); resolverView = v }
+  // 靠近布局视口边框时，引擎只认边框、不认里面的线；这里不用选边框，关掉
+  for (const p of (v as any).activeLayoutView?.viewportViews ?? []) p.isNearPaperBorder = () => false
   try {
     const r = resolver.resolve({ cursorWcs: w, lastPoint: from ? { ...from, z: 0 } : undefined, hitRadiusPx: 18 })
     if (r) return { p: { x: r.x, y: r.y }, type: MODE[r.type] ?? '吸附' }
