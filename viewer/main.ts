@@ -1,5 +1,5 @@
 import './gl'
-import { AcApDocManager, AcApI18n, AcApSettingManager, AcEdOpenMode, AcEdOsnapResolver, MEASUREMENT_LENGTH_FORMAT_OPTIONS, setMeasurementUnitOverride } from '@mlightcad/cad-simple-viewer'
+import { AcApDocManager, AcApI18n, AcApSettingManager, AcEdOpenMode, MEASUREMENT_LENGTH_FORMAT_OPTIONS, setMeasurementUnitOverride } from '@mlightcad/cad-simple-viewer'
 import { AcDbDatabaseConverterManager, AcDbFileType, acdbHostApplicationServices } from '@mlightcad/data-model'
 import { AcDbLibreDwgConverter } from '@mlightcad/libredwg-converter'
 import { fixInheritedLineMaterials, liftDarkColors } from './fixes'
@@ -8,6 +8,8 @@ import * as M from './marks'
 import type { Mark, P } from './marks'
 import * as store from './store'
 import * as inc from './incoming'
+import { setup } from './snap'
+import type { Hit } from './snap'
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T
 const at = (p: string) => new URL(p, document.baseURI).href
@@ -59,7 +61,7 @@ function applyUnits() {
   M.redraw()
 }
 const showUnit = () => document.querySelectorAll<HTMLElement>('#unit b').forEach(b => b.classList.toggle('on', b.dataset.u === unit))
-$('unit').onclick = () => { unit = unit === 'mm' ? 'in' : 'mm'; keep('unit', unit); showUnit(); if (opened) applyUnits() }
+$('unit').onclick = () => { unit = unit === 'mm' ? 'in' : 'mm'; keep('unit', unit); showUnit(); if (opened) { applyUnits(); buttons() } }
 showUnit()
 const applyBg = () => { cad.curView.backgroundColor = dark ? 0x000000 : 0xffffff; liftDarkColors(dark, cad.curView); M.redraw() }
 
@@ -181,44 +183,57 @@ async function shot() {
 }
 
 // ---------- 工具 ----------
-const HINT: Record<string, string[]> = { dim: ['按住找第一点，松手确定', '按住找第二点，松手确定', '往旁边拉出尺寸线，松手固定'], ink: ['单指写画，双指移动缩放'], text: ['点一下要放字的位置'], view: [''] }
-let draft: { a?: P; b?: P } = {}
-function hint() { $('hint').textContent = opened ? HINT[tool][tool === 'dim' ? (draft.b ? 2 : draft.a ? 1 : 0) : 0] : '' }
-function buttons() { $('del').hidden = !M.picked; document.querySelectorAll<HTMLElement>('#tools [data-t]').forEach(b => b.classList.toggle('on', b.dataset.t === tool)) }
-function setTool(t: string) { tool = t; draft = {}; M.setLive(null); M.setCross(null); if (t !== 'view') M.pick(null); $('loupe').hidden = true; hint(); buttons() }
+let first: Hit | null = null, lesson = +pref('lesson', '0')
+const { snapAt, pair, px } = setup(() => cad.curView)
+/** 底下那一条：现在该干什么、量出多少、怎么改 */
+function buttons() {
+  document.querySelectorAll<HTMLElement>('#tools [data-t]').forEach(b => b.classList.toggle('on', b.dataset.t === tool))
+  const m = M.picked, d = (M.live?.k === 'dim' ? M.live : m?.k === 'dim' ? m : null) as any
+  $('val').textContent = d ? M.label(d) : ''
+  $('hint').textContent = !opened ? '' : d ? (d !== m ? '松手就量好' : lesson < 4 ? '拖圆点改位置，拖数字挪开' : '') : m ? '' :
+    tool === 'dim' ? (first ? '再点第二个点' : '点一下要量的点，按住可放大对准') : tool === 'ink' ? '单指写画，双指移动缩放' : tool === 'text' ? '点一下要放字的位置' : ''
+  $('del').hidden = !m; $('redo').hidden = !(tool === 'dim' && first && !m)
+  // 两点既不平也不直时，才需要选量哪个方向
+  const u = d ? px() : 1; $('dir').hidden = !(m && d === m && Math.abs(d.a.x - d.b.x) > 2 * u && Math.abs(d.a.y - d.b.y) > 2 * u)
+  document.querySelectorAll<HTMLElement>('#dir button').forEach(b => b.classList.toggle('on', b.dataset.d === (d?.dir ?? '')))
+  $('act').hidden = !$('val').textContent && !$('hint').textContent && !m
+}
+function setFirst(h: Hit | null) { first = h; M.setPin(h?.p ?? null); M.setLive(null) }
+function setTool(t: string) { tool = t; setFirst(null); M.setCross(null); M.pick(null); $('loupe').hidden = true; buttons() }
+document.querySelectorAll<HTMLElement>('#dir button').forEach(b => (b.onclick = () => { const m = M.picked; if (m?.k !== 'dim') return; M.snap(); m.dir = (b.dataset.d || undefined) as any; m.at = M.place(m); M.done() }))
+$('redo').onclick = () => { setFirst(null); buttons() }
 document.querySelectorAll<HTMLElement>('#tools [data-t]').forEach(b => (b.onclick = () => opened && setTool(b.dataset.t!)))
-$('undo').onclick = () => { if (draft.a) { draft = draft.b ? { a: draft.a } : {}; M.setLive(null); hint() } else M.undo(); buttons() }
+$('undo').onclick = () => { first ? setFirst(null) : M.undo(); buttons() }
 $('fit').onclick = () => { if (opened) { fit(); remember() } }
 $('del').onclick = () => { if (M.picked) M.remove(M.picked) }
 
-// ---------- 吸附和放大镜 ----------
-const MODE: Record<number, string> = { 1: '端点', 2: '中点', 3: '圆心', 4: '节点', 5: '象限点', 6: '交点', 7: '插入点', 8: '垂足', 9: '切点', 10: '最近点', 11: '中心' }
-let resolver: any = null, resolverView: any = null
-function snapAt(s: P, from?: P): { p: P; type: string } {
-  const v = cad.curView, w = v.screenToWorld(s)
-  if (resolverView !== v) { resolver = new AcEdOsnapResolver(v as any); resolverView = v }
-  try {
-    const r = resolver.resolve({ cursorWcs: w, lastPoint: from ? { ...from, z: 0 } : undefined, hitRadiusPx: 18 })
-    if (r) return { p: { x: r.x, y: r.y }, type: MODE[r.type] ?? '吸附' }
-  } catch (e) { console.warn('吸附', e) }
-  return { p: { x: w.x, y: w.y }, type: '' }
-}
+// ---------- 放大镜 ----------
 const lens = $<HTMLCanvasElement>('loupe'), lx = lens.getContext('2d')!
-function loupe(finger: P, c: { p: P; type: string }) {
-  const v = cad.curView, s = v.worldToScreen(c.p), cv = v.canvas, r = $('cad').getBoundingClientRect(), k = cv.width / r.width, Z = 3, half = 140 / Z / 2
+function loupe(finger: P, target: P, c: Hit) {
+  const v = cad.curView, s = v.worldToScreen(c.p), cv = v.canvas, r = $('cad').getBoundingClientRect(), k = cv.width / r.width, Z = 3, half = 150 / Z / 2
   lens.hidden = false
   // 放在手指上方，靠边时换到旁边，别被手挡住
-  const top = finger.y > 190; lens.style.left = Math.max(4, Math.min(r.width - 144, finger.x - (top ? 70 : finger.x > r.width / 2 ? 200 : -60))) + 'px'; lens.style.top = Math.max(4, top ? finger.y - 190 : finger.y - 40) + 'px'
-  lx.fillStyle = dark ? '#000' : '#fff'; lx.fillRect(0, 0, 280, 280)
-  lx.imageSmoothingEnabled = false; lx.drawImage(cv, (s.x - half) * k, (s.y - half) * k, half * 2 * k, half * 2 * k, 0, 0, 280, 280)
-  lx.strokeStyle = c.type ? '#30d158' : dark ? '#fff' : '#000'; lx.lineWidth = 2.5; lx.beginPath(); lx.moveTo(140, 96); lx.lineTo(140, 184); lx.moveTo(96, 140); lx.lineTo(184, 140); lx.stroke()
-  if (c.type) { lx.lineWidth = 4; lx.strokeRect(124, 124, 32, 32); lx.font = '600 26px -apple-system,PingFang SC,sans-serif'; lx.textAlign = 'center'; lx.lineWidth = 6; lx.strokeStyle = dark ? '#000' : '#fff'; lx.strokeText(c.type, 140, 238); lx.fillStyle = '#30d158'; lx.fillText(c.type, 140, 238) }
+  const y = Math.min(finger.y, target.y), top = y > 200
+  lens.style.left = Math.max(4, Math.min(r.width - 154, top ? finger.x - 75 : finger.x > r.width / 2 ? Math.min(finger.x, target.x) - 215 : Math.max(finger.x, target.x) + 65)) + 'px'; lens.style.top = Math.max(4, top ? y - 200 : y - 40) + 'px'
+  // 十字是手指对着的位置，绿框是会吸到的点
+  const at = (q: P) => ({ x: 150 + (q.x - target.x) * Z * 2, y: 150 + (q.y - target.y) * Z * 2 }), t = at(s)
+  lx.fillStyle = dark ? '#000' : '#fff'; lx.fillRect(0, 0, 300, 300)
+  lx.imageSmoothingEnabled = false; lx.drawImage(cv, (target.x - half) * k, (target.y - half) * k, half * 2 * k, half * 2 * k, 0, 0, 300, 300)
+  const line = (w: number, col: string, f: () => void) => { lx.beginPath(); f(); lx.lineWidth = w; lx.strokeStyle = col; lx.stroke() }
+  const o = first && job?.type !== 'pin' ? at(v.worldToScreen(M.pin ?? first.p)) : null
+  if (o) line(3, '#ff9f0a', () => { lx.moveTo(o.x, o.y); lx.lineTo(t.x, t.y) })
+  for (const [w, col] of [[5, dark ? '#000' : '#fff'], [2, dark ? '#fff' : '#000']] as const) line(w, col, () => { lx.moveTo(150, 126); lx.lineTo(150, 174); lx.moveTo(126, 150); lx.lineTo(174, 150) })
+  if (c.type) { line(5, '#30d158', () => lx.rect(t.x - 14, t.y - 14, 28, 28)); lx.font = '600 28px -apple-system,PingFang SC,sans-serif'; lx.textAlign = 'center'; lx.lineWidth = 7; lx.strokeStyle = dark ? '#000' : '#fff'; lx.strokeText(c.type, 150, 262); lx.fillStyle = '#30d158'; lx.fillText(c.type, 150, 262) }
 }
 
-// ---------- 手势：看图时单指移动、双指缩放、双击放大；其他工具单指干活、双指照样移动缩放 ----------
+// ---------- 手势 ----------
+// 看图：单指移动、双指缩放、双击放大。
+// 测量：点一下定点；按住出放大镜，对准后松手；直接滑是移动图；选中的尺寸可以拖圆点、拖数字。
+// 手写打字：单指干活，双指照样移动缩放。
 const stage = $('stage'), fingers = new Map<number, P>()
-type Job = { type: 'pan' | 'dim' | 'pull' | 'ink' | 'text' | 'grip' | 'pinch' | 'none'; down: P; w: P; moved: boolean; grip?: M.Grip; before?: string; t: number }
-let job: Job | null = null, tap: { p: P; t: number } | null = null, pinch: { d: number; mid: P } | null = null
+type Job = { type: 'pan' | 'poke' | 'aim' | 'pin' | 'ink' | 'text' | 'grip' | 'pinch' | 'none'; down: P; w: P; moved: boolean; grip?: M.Grip; before?: string; t: number; to?: P; last?: number }
+const HOLD = 220
+let holdTimer = 0, job: Job | null = null, tap: { p: P; t: number } | null = null, pinch: { d: number; mid: P } | null = null
 const pos = (e: PointerEvent): P => { const r = $('cad').getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top } }
 const eat = (e: Event) => { e.preventDefault(); e.stopImmediatePropagation() }
 const W = (s: P): P => { const w = cad.curView.screenToWorld(s); return { x: w.x, y: w.y } }
@@ -230,41 +245,68 @@ function shift(from: P, to: P, k = 1) {
   look({ cx: w0.x - (to.x / r.width - 0.5) * w, cy: w0.y + (to.y / r.height - 0.5) * h, w, h }); remember()
 }
 function abandon() {
-  if (job?.type === 'grip' && job.before) { const i = M.marks.indexOf(job.grip!.m); if (i >= 0) { Object.assign(M.marks[i], JSON.parse(job.before)); M.redraw() } }
-  if (job?.type === 'ink' || job?.type === 'dim') M.setLive(null)
+  clearTimeout(holdTimer)
+  if (job?.type === 'grip' && job.before) { const i = M.marks.indexOf(job.grip!.m); if (i >= 0) { delete (M.marks[i] as any).dir; Object.assign(M.marks[i], JSON.parse(job.before)); M.redraw() } }
+  if (job?.type === 'ink' || job?.type === 'aim' || job?.type === 'pin') { M.setLive(null); M.setPin(first?.p ?? null) }
   M.setCross(null); $('loupe').hidden = true
+}
+/** 对准用的点：手指移得慢时它走得更慢，方便微调 */
+function creep(p: P, was: P, t: number) {
+  const j = job!, d = Math.hypot(p.x - was.x, p.y - was.y), k = Math.max(0.35, Math.min(1, d / Math.max(1, t - (j.last ?? t - 16)) / 0.35)), r = $('cad').getBoundingClientRect()
+  j.to = { x: Math.max(0, Math.min(r.width, j.to!.x + (p.x - was.x) * k)), y: Math.max(0, Math.min(r.height, j.to!.y + (p.y - was.y) * k)) }; j.last = t
+}
+let aimed: { a: P; b: Hit } | null = null
+function aim(p: P) {
+  const j = job!, c = snapAt(j.to!, 13)
+  if (j.type === 'pin') { aimed = { a: c.p, b: c }; M.setPin(c.p) }
+  else if (j.type === 'grip') {
+    const m = j.grip!.m as any, o = j.grip!.key === 'a' ? 'b' : 'a', n = pair({ p: m[o], type: '端点' }, c, true)
+    m[j.grip!.key] = n.b.p; aimed = null; M.setCross(n.b); loupe(p, j.to!, n.b); M.redraw(); buttons(); return
+  } else if (first) { aimed = pair(first, c, true); M.setPin(aimed.a); const d = { k: 'dim' as const, layout: layoutName, a: aimed.a, b: aimed.b.p, at: aimed.b.p }; M.setLive(far(d) ? d : null) }
+  else aimed = { a: c.p, b: c }
+  M.setCross(aimed.b); loupe(p, j.to!, aimed.b); buttons()
+}
+const far = (d: { a: P; b: P }) => Math.hypot(d.a.x - d.b.x, d.a.y - d.b.y) > 1.5 * px()
+/** 定下一个点。第二点一定，尺寸就量好、摆好、选中，接着点就是量下一个 */
+function put(c: Hit, exact: boolean) {
+  if (!first) { M.pick(null); setFirst(c); buttons(); return }
+  const n = pair(first, c, exact), d = { k: 'dim' as const, layout: layoutName, a: n.a, b: n.b.p, at: n.b.p }
+  if (!far(d)) { M.setLive(null); M.setPin(first.p); buttons(); return }
+  d.at = M.place(d); setFirst(null); keep('lesson', String(++lesson)); M.pick(d); M.add(d); buttons()
 }
 stage.addEventListener('pointerdown', e => {
   eat(e); if (!opened) return
   const p = pos(e); fingers.set(e.pointerId, p); try { stage.setPointerCapture(e.pointerId) } catch {}
-  if (fingers.size === 2) { abandon(); job = { type: 'pinch', down: p, w: p, moved: true, t: 0 }; pinch = two(); return }
+  if (fingers.size === 2) { abandon(); job = { type: 'pinch', down: p, w: p, moved: true, t: 0 }; pinch = two(); buttons(); return }
   if (fingers.size > 2) return
   const w = W(p), base = { down: p, w, moved: false, t: e.timeStamp }
-  if (tool === 'dim') { job = { ...base, type: draft.b ? 'pull' : 'dim' }; aim(p) }
-  else if (tool === 'ink') { job = { ...base, type: 'ink' }; M.setLive({ k: 'ink', layout: layoutName, pts: [w] }) }
+  if (tool === 'ink') { job = { ...base, type: 'ink' }; M.setLive({ k: 'ink', layout: layoutName, pts: [w] }) }
   else if (tool === 'text') job = { ...base, type: 'text' }
-  else { const g = M.picked ? M.hit(p) : null; job = g && g.m === M.picked ? { ...base, type: 'grip', grip: g, before: JSON.stringify(g.m) } : { ...base, type: 'pan' } }
+  else {
+    const g = M.picked ? M.hit(p) : null, q = first && cad.curView.worldToScreen(first.p)
+    if (g && g.m === M.picked) job = { ...base, type: 'grip', grip: g, before: JSON.stringify(g.m) }
+    else if (q && Math.hypot(q.x - p.x, q.y - p.y) < 26) job = { ...base, type: 'pin', to: { x: q.x, y: q.y } }
+    else job = { ...base, type: tool === 'dim' ? 'poke' : 'pan' }
+    if (job.type === 'grip' && (g!.key === 'a' || g!.key === 'b')) { const o = cad.curView.worldToScreen((g!.m as any)[g!.key]); job.to = { x: o.x, y: o.y } }
+    clearTimeout(holdTimer)
+    if (job.type === 'poke') holdTimer = window.setTimeout(() => { if (job?.type === 'poke' && !job.moved) { job.type = 'aim'; job.to = fingers.values().next().value!; aim(job.to) } }, HOLD)
+  }
 }, true)
-function aim(p: P) {
-  if (draft.b) { M.setLive({ k: 'dim', layout: layoutName, a: draft.a!, b: draft.b, at: W(p) }); return }
-  const c = snapAt(p, draft.a); M.setCross(c)
-  if (draft.a) M.setLive({ k: 'dim', layout: layoutName, a: draft.a, b: c.p, at: c.p })
-  loupe(p, c)
-}
 stage.addEventListener('pointermove', e => {
   eat(e); if (!fingers.has(e.pointerId) || !job) return
   const p = pos(e), was = fingers.get(e.pointerId)!; fingers.set(e.pointerId, p)
   if (job.type === 'pinch') { if (fingers.size < 2) return; const n = two(); shift(pinch!.mid, n.mid, pinch!.d > 8 ? n.d / pinch!.d : 1); pinch = n; return }
-  if (!job.moved && Math.hypot(p.x - job.down.x, p.y - job.down.y) < (job.type === 'dim' || job.type === 'pull' ? 0 : 7)) return
-  if (!job.moved && job.type === 'pan') { job.moved = true; shift(job.down, p); return }
-  job.moved = true
+  if (job.type === 'aim') { job.moved = true; creep(p, was, e.timeStamp); aim(p); return }
+  if (!job.moved && Math.hypot(p.x - job.down.x, p.y - job.down.y) < 7) return
+  if (!job.moved && (job.type === 'pan' || job.type === 'poke')) { clearTimeout(holdTimer); job.type = 'pan'; job.moved = true; shift(job.down, p); return }
+  const start = !job.moved; job.moved = true
   if (job.type === 'pan') shift(was, p)
-  else if (job.type === 'dim' || job.type === 'pull') aim(p)
+  else if (job.type === 'pin') { creep(p, start ? job.down : was, e.timeStamp); aim(p) }
   else if (job.type === 'ink') { const l = M.live as any; for (const c of (e.getCoalescedEvents?.().length ? e.getCoalescedEvents() : [e])) l.pts.push(W(pos(c as PointerEvent))); M.setLive(l) }
   else if (job.type === 'grip') {
     const g = job.grip!, m = g.m as any, w = W(p)
-    if (g.key === 'a' || g.key === 'b') { const c = snapAt(p, g.key === 'a' ? m.b : m.a); m[g.key] = c.p; M.setCross(c); loupe(p, c) }
-    else if (g.key === 'all') { const o = JSON.parse(job.before!); m.pts = o.pts.map((q: P) => ({ x: q.x + w.x - job!.w.x, y: q.y + w.y - job!.w.y })) }
+    if (g.key === 'a' || g.key === 'b') { creep(p, start ? job.down : was, e.timeStamp); aim(p); return }
+    if (g.key === 'all') { const o = JSON.parse(job.before!); m.pts = o.pts.map((q: P) => ({ x: q.x + w.x - job!.w.x, y: q.y + w.y - job!.w.y })) }
     else { const o = JSON.parse(job.before!)[g.key]; m[g.key] = { x: o.x + w.x - job.w.x, y: o.y + w.y - job.w.y } }
     M.redraw()
   }
@@ -274,13 +316,22 @@ stage.addEventListener('pointerup', async e => {
   const p = pos(e), j = job
   // 双指抬起一根：剩下那根不接着干活，免得误画
   if (j.type === 'pinch' || j.type === 'none') { job = fingers.size ? { ...j, type: 'none' } : null; return }
-  job = null
-  if (j.type === 'dim') {
-    const c = snapAt(p, draft.a); M.setCross(null); $('loupe').hidden = true
-    if (!draft.a) draft = { a: c.p }
-    else if (Math.hypot(c.p.x - draft.a.x, c.p.y - draft.a.y) > 1e-9) { draft.b = c.p; M.setLive({ k: 'dim', layout: layoutName, a: draft.a, b: c.p, at: c.p }) }
-    hint()
-  } else if (j.type === 'pull') { M.setLive(null); M.add({ k: 'dim', layout: layoutName, a: draft.a!, b: draft.b!, at: W(p) }); draft = {}; hint() }
+  job = null; clearTimeout(holdTimer)
+  if (j.type === 'aim' || (j.type === 'pin' && j.moved)) {
+    const c = snapAt(j.to!, 13); M.setCross(null); $('loupe').hidden = true
+    if (j.type === 'pin') { setFirst(c); buttons() } else put(c, true)
+  } else if (tool === 'dim' && !j.moved && (j.type === 'poke' || j.type === 'pin' || j.type === 'grip')) {
+    // 点到别的数字是选中它；点在选中尺寸的端点上，是从这里接着量
+    let n = first ? null : M.onNumber(p)?.m
+    if (n) { const c = snapAt(p, 12), s = cad.curView.worldToScreen(c.p); if (c.type && !c.line && Math.hypot(s.x - p.x, s.y - p.y) < M.onNumber(p)!.d) n = null } // 数字下面正好有端点，点得更近的算
+    const g = j.grip, q = g && (g.key === 'a' || g.key === 'b') ? cad.curView.worldToScreen((g.m as any)[g.key]) : null
+    if (n) M.pick(n); else if (!g || (q && Math.hypot(q.x - p.x, q.y - p.y) < 24)) {
+      const c = snapAt(p)
+      // 量完点一下空白处，只是取消选中
+      if (M.picked && !first && !c.type) M.pick(null); else put(c, false)
+    }
+    buttons()
+  }
   else if (j.type === 'ink') { const l = M.live as any; M.setLive(null); if (l?.pts.length > 1) M.add(l) }
   else if (j.type === 'text') { const s = await askText(); if (s) { M.add({ k: 'text', layout: layoutName, p: j.w, s }); setTool('view') } }
   else if (j.type === 'grip') {
@@ -289,10 +340,10 @@ stage.addEventListener('pointerup', async e => {
     else if (j.grip!.m.k === 'text') { const m = j.grip!.m, s = await askText(m.s); if (s) { M.snap(); m.s = s; M.done() } }
   } else if (!j.moved) {
     if (tap && e.timeStamp - tap.t < 320 && Math.hypot(tap.p.x - p.x, tap.p.y - p.y) < 30) { tap = null; const r = $('cad').getBoundingClientRect(); shift(p, { x: r.width / 2, y: r.height / 2 }, 2.5); return }
-    tap = { p, t: e.timeStamp }; M.pick(M.hit(p)?.m ?? null); buttons()
+    tap = { p, t: e.timeStamp }; if (tool === 'view') M.pick(M.hit(p)?.m ?? null); buttons()
   }
 }, true)
-stage.addEventListener('pointercancel', e => { eat(e); fingers.delete(e.pointerId); abandon(); job = fingers.size && job ? { ...job, type: 'none' } : null }, true)
+stage.addEventListener('pointercancel', e => { eat(e); fingers.delete(e.pointerId); abandon(); buttons(); job = fingers.size && job ? { ...job, type: 'none' } : null }, true)
 stage.addEventListener('wheel', e => { eat(e); if (opened) { const p = pos(e as any); shift(p, p, Math.exp(-e.deltaY * 0.0015)) } }, { capture: true, passive: false })
 for (const t of ['touchstart', 'touchmove', 'touchend', 'mousedown', 'mousemove', 'mouseup', 'click', 'dblclick', 'contextmenu']) stage.addEventListener(t, eat, { capture: true, passive: false })
 document.addEventListener('gesturestart', e => e.preventDefault())
@@ -351,4 +402,4 @@ if (sw) {
   $('ver').onclick = () => check(true)
 }
 navigator.storage?.persist?.()
-Object.assign(window as any, { lab: { cad, open, goLayout, layouts, setTool, fit, area, look, snapAt, M, inc, missed: () => cad.curView.missedData }, labReady: true })
+Object.assign(window as any, { lab: { cad, open, goLayout, layouts, setTool, fit, area, look, snapAt, pair, M, first: () => first, job: () => job, inc, missed: () => cad.curView.missedData }, labReady: true })

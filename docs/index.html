@@ -12,14 +12,14 @@
 <title>DWG 看图</title>
 <link rel="manifest" href="./manifest.webmanifest">
 <link rel="apple-touch-icon" href="./icon-180.png">
-  <script type="module" crossorigin src="./assets/index-B4v3kzqp.js"></script>
-  <link rel="stylesheet" crossorigin href="./assets/index-D4Jr_GMm.css">
+  <script type="module" crossorigin src="./assets/index-DbPNNlU5.js"></script>
+  <link rel="stylesheet" crossorigin href="./assets/index-BsQllGPh.css">
 </head>
 <body>
 <main id="stage">
   <div id="cad"></div>
   <svg id="marks"></svg>
-  <canvas id="loupe" width="280" height="280" hidden></canvas>
+  <canvas id="loupe" width="300" height="300" hidden></canvas>
 </main>
 <header id="bar">
   <button id="home" aria-label="图纸列表"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
@@ -36,8 +36,7 @@
   <button id="undo"><svg viewBox="0 0 24 24"><path d="M9 6L4 11l5 5M4 11h10a5 5 0 0 1 0 10h-3"/></svg><span>撤销</span></button>
   <button id="fit"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg><span>全图</span></button>
 </nav>
-<div id="hint"></div>
-<button id="del" hidden>删除</button>
+<div id="act" hidden><div><b id="val"></b><span id="hint"></span></div><div id="dir" hidden><button data-d="">直接</button><button data-d="h">横</button><button data-d="v">竖</button></div><button id="redo" hidden>重选</button><button id="del" hidden>删除</button></div>
 <button id="again" hidden>粘贴打开新图纸</button>
 <section id="welcome">
   <div class="in">
