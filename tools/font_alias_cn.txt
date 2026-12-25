@@ -1,0 +1,18 @@
+pdf simsun
+PDF SimSun
+@SimSun
+@simsun
+@宋体
+@黑体
+@simhei
+simsunb
+msyhbd
+msyhl
+dengb
+dengl
+deng
+stheiti
+stkaiti
+stfangsong
+simli
+simyou

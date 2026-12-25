@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' blob: data:; script-src 'self' blob: 'wasm-unsafe-eval' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' blob: data:; worker-src 'self' blob:">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="DWG看图">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#000000">
+<title>DWG 看图</title>
+<link rel="manifest" href="./manifest.webmanifest">
+<link rel="apple-touch-icon" href="./icon-180.png">
+<link rel="stylesheet" href="./style.css">
+</head>
+<body>
+<main id="stage">
+  <div id="cad"></div>
+  <svg id="marks"></svg>
+  <canvas id="loupe" width="280" height="280" hidden></canvas>
+</main>
+<header id="bar">
+  <button id="home" aria-label="图纸列表"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
+  <span id="name"></span>
+  <button id="unit" aria-label="切换毫米和英寸"><b data-u="mm">mm</b><b data-u="in">in</b></button>
+  <button id="more" aria-label="更多"><svg viewBox="0 0 24 24"><path d="M5 12h.01M12 12h.01M19 12h.01"/></svg></button>
+</header>
+<nav id="tools">
+  <button data-t="view"><svg viewBox="0 0 24 24"><path d="M12 3v18M3 12h18M12 3l-3 3m3-3l3 3M12 21l-3-3m3 3l3-3M3 12l3-3m-3 3l3 3M21 12l-3-3m3 3l-3 3"/></svg><span>看图</span></button>
+  <button data-t="dim"><svg viewBox="0 0 24 24"><path d="M4 6v12M20 6v12M4 12h16M7 9l-3 3 3 3M17 9l3 3-3 3"/></svg><span>测量</span></button>
+  <button data-t="ink"><svg viewBox="0 0 24 24"><path d="M4 20l1-4L16 5l3 3L8 19z"/></svg><span>手写</span></button>
+  <button data-t="text"><svg viewBox="0 0 24 24"><path d="M5 6h14M12 6v13"/></svg><span>打字</span></button>
+  <i></i>
+  <button id="undo"><svg viewBox="0 0 24 24"><path d="M9 6L4 11l5 5M4 11h10a5 5 0 0 1 0 10h-3"/></svg><span>撤销</span></button>
+  <button id="fit"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg><span>全图</span></button>
+</nav>
+<div id="hint"></div>
+<button id="del" hidden>删除</button>
+<section id="welcome">
+  <div class="in">
+    <h1>DWG 看图</h1>
+    <button id="paste" class="primary" hidden>粘贴打开微信图纸</button>
+    <button id="open" class="second">从「文件」选择</button>
+    <input id="file" type="file" hidden>
+    <h2 hidden>最近打开</h2>
+    <ul id="recent"></ul>
+    <p id="ready"></p>
+  </div>
+</section>
+<div id="busy" hidden><i></i><span>正在打开…</span></div>
+<dialog id="sheet"></dialog>
+<dialog id="ask"><form method="dialog"><textarea rows="3" placeholder="输入文字"></textarea><div><button value="">取消</button><button value="ok" class="primary">放到图上</button></div></form></dialog>
+<dialog id="msg"><p></p><form method="dialog"><button class="primary">好</button></form></dialog>
+<script type="module" src="./main.ts"></script>
+</body>
+</html>

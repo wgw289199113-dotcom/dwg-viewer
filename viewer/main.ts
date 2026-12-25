@@ -1,0 +1,323 @@
+import './gl'
+import { AcApDocManager, AcApI18n, AcApSettingManager, AcEdOpenMode, AcEdOsnapResolver, MEASUREMENT_LENGTH_FORMAT_OPTIONS, setMeasurementUnitOverride } from '@mlightcad/cad-simple-viewer'
+import { AcDbDatabaseConverterManager, AcDbFileType, acdbHostApplicationServices } from '@mlightcad/data-model'
+import { AcDbLibreDwgConverter } from '@mlightcad/libredwg-converter'
+import { fixInheritedLineMaterials, liftDarkColors } from './fixes'
+import { measureThroughViewports } from './paper'
+import * as M from './marks'
+import type { Mark, P } from './marks'
+import * as store from './store'
+import * as inc from './incoming'
+
+const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T
+const at = (p: string) => new URL(p, document.baseURI).href
+const pref = (k: string, d: string) => localStorage.getItem('dwg.' + k) ?? d
+const keep = (k: string, v: string) => localStorage.setItem('dwg.' + k, v)
+const say = (s: string) => { $('msg').querySelector('p')!.textContent = s; $<HTMLDialogElement>('msg').showModal() }
+
+// ---------- 引擎（和电脑版同一套） ----------
+AcApSettingManager.configure({ storageKey: 'dwg.engine', defaults: { isShowCommandLine: false, isShowCoordinate: false, isShowViewCubeCompass: false, isShowStats: false, isShowToolbar: false, isShowRibbon: false, isShowShortCutToolbar: false } } as any)
+AcDbDatabaseConverterManager.instance.register(AcDbFileType.DWG, new AcDbLibreDwgConverter({ convertByEntityType: false, useWorker: true, parserWorkerUrl: at('assets/libredwg-parser-worker.js') }))
+AcApI18n.setCurrentLocale('zh' as any)
+AcApDocManager.createInstance({
+  container: $('cad'), autoResize: true, baseUrl: at('cad-data/'), useMainThreadDraw: true, simpleUi: false, notificationCenter: false, builtinOpenFileDialog: false,
+  webworkerFileUrls: { mtextRender: at('assets/mtext-renderer-worker.js'), dwgParser: at('assets/libredwg-parser-worker.js') }
+} as any)
+const cad = AcApDocManager.instance
+const db = () => cad.curDocument.database as any
+fixInheritedLineMaterials(cad.curView)
+measureThroughViewports(() => cad.curView)
+MEASUREMENT_LENGTH_FORMAT_OPTIONS.showApproximate = false
+
+// ---------- 状态 ----------
+let rec: store.Rec | null = null, opened = false, layoutName = 'Model', tool = 'view', origUnits = 0
+let unit = pref('unit', 'mm'), dark = pref('black', '1') === '1'
+let saveTimer = 0, used = false
+const box = (cx: number, cy: number, w: number, h: number) => ({ min: { x: cx - w / 2, y: cy - h / 2 }, max: { x: cx + w / 2, y: cy + h / 2 }, center: { x: cx, y: cy }, size: { x: w, y: h }, getCenter: (t: any) => t.set(cx, cy), getSize: (t: any) => t.set(w, h) }) as any
+const area = () => { const r = $('cad').getBoundingClientRect(), v = cad.curView, a = v.screenToWorld({ x: 0, y: r.height }), b = v.screenToWorld({ x: r.width, y: 0 }); return { cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2, w: b.x - a.x, h: b.y - a.y } }
+const look = (c: { cx: number; cy: number; w: number; h: number }) => cad.curView.zoomTo(box(c.cx, c.cy, c.w, c.h), 1)
+function remember() {
+  clearTimeout(saveTimer)
+  saveTimer = window.setTimeout(flush, 500)
+}
+async function flush() {
+  clearTimeout(saveTimer)
+  if (!rec || !opened) return
+  const c = area(); rec.marks = JSON.parse(JSON.stringify(M.marks)); rec.view = [c.cx, c.cy, c.w, c.h]; rec.layout = layoutName
+  try { await store.save(rec) } catch (e) { console.warn('没存上', e) }
+}
+addEventListener('pagehide', flush); document.addEventListener('visibilitychange', () => { if (document.hidden) flush() })
+M.start(cad, document.getElementById('marks') as any, { layout: () => layoutName, light: () => !dark, changed: () => { remember(); buttons() } })
+
+// ---------- 单位和底色 ----------
+function applyUnits() {
+  const d = db(), src = rec?.src ?? 0
+  // 图纸没写单位时按 MEASUREMENT 猜：0 英制，1 公制
+  d.insunits = src || origUnits || (d.measurement === 0 ? 1 : 4)
+  setMeasurementUnitOverride(unit === 'in' ? { lengthUnit: 1, lunits: 2, luprec: 3 } : { lengthUnit: 4, lunits: 2, luprec: 1 })
+  M.redraw()
+}
+const showUnit = () => document.querySelectorAll<HTMLElement>('#unit b').forEach(b => b.classList.toggle('on', b.dataset.u === unit))
+$('unit').onclick = () => { unit = unit === 'mm' ? 'in' : 'mm'; keep('unit', unit); showUnit(); if (opened) applyUnits() }
+showUnit()
+const applyBg = () => { cad.curView.backgroundColor = dark ? 0x000000 : 0xffffff; liftDarkColors(dark, cad.curView); M.redraw() }
+
+// ---------- 打开 ----------
+async function open(name: string, buf: ArrayBuffer) {
+  if (!inc.isDrawing(buf, name)) { say('这个文件不是 DWG 或 DXF 图纸。\n如果是从微信来的，请等它下载完再打开。'); return false }
+  await flush()
+  $('busy').hidden = false; await new Promise(r => setTimeout(r, 50))
+  let why = ''
+  const onFail = (e: any) => { why = String(e.error?.message ?? e.error ?? e.phase) }
+  cad.events.openFailed.addEventListener(onFail)
+  try {
+    const id = await store.hash(buf), old = await store.get(id).catch(() => undefined)
+    const next: store.Rec = { ...old, id, name, size: buf.byteLength, time: Date.now() }
+    // 先存副本再解析：大图万一让系统关掉页面，重开后还能在列表里找到
+    const kept = await store.save(next, old ? undefined : buf).then(() => true, () => { say('手机存储空间不够，这张图能看，但不会留在最近列表里。'); return false })
+    // 换图时整页重来：引擎不会把上一张的内存还干净，连开几张手机会闪退
+    if (used && kept) { sessionStorage.setItem('next', id); (cad.curView.canvas.getContext('webgl2') as any)?.getExtension('WEBGL_lose_context')?.loseContext(); location.reload(); await new Promise(() => {}) }
+    used = true
+    if (kept) localStorage.setItem('dwg.opening', name)
+    opened = false; M.load([])
+    const ok = await cad.openDocument(name, buf, { mode: AcEdOpenMode.Write, progressiveRendering: false } as any)
+    if (!ok) throw new Error(why || '无法识别')
+    await cad.curView.waitUntilIdle(90000)
+    rec = next; opened = true; origUnits = db().insunits ?? 0
+    layoutName = currentLayout(); showPlotOnly(layoutName !== 'Model')
+    applyUnits(); applyBg()
+    if (old?.layout && old.layout !== layoutName && layouts().includes(old.layout)) await goLayout(old.layout)
+    else fit()
+    if (old?.view?.every(Number.isFinite)) { const [cx, cy, w, h] = old.view; look({ cx, cy, w, h }) }
+    M.load((old?.marks as Mark[]) ?? [])
+    $('name').textContent = name; $('welcome').hidden = true; setTool('view')
+    return true
+  } catch (e: any) {
+    say(`这张图打不开：${name}\n\n${e.message ?? e}`); $('welcome').hidden = false; recents()
+    return false
+  } finally { localStorage.removeItem('dwg.opening'); cad.events.openFailed.removeEventListener(onFail); $('busy').hidden = true }
+}
+$('open').onclick = () => $('file').click()
+$<HTMLInputElement>('file').onchange = async e => {
+  const i = e.target as HTMLInputElement, f = i.files?.[0]; if (!f) return
+  $('busy').hidden = false
+  const buf = await inc.read(f); $('busy').hidden = true
+  buf ? await open(f.name, buf) : say('手机没能读出这个文件。\n如果它还在云端，请先在「文件」里点一下让它下载完，再打开。')
+  i.value = ''
+}
+const NOPE = '剪贴板里没有图纸。\n\n先在微信里点开图纸，选「用其他应用打开」，再点「送到DWG看图」，然后回到这里粘贴。'
+$('paste').hidden = !navigator.clipboard?.readText
+$('paste').onclick = async () => {
+  let g: inc.Got | null = null
+  try { g = await inc.fromClipboard() } catch { return }
+  g ? await open(g.name, g.buf) : say(NOPE)
+}
+addEventListener('paste', async e => { if ((e.target as HTMLElement).tagName === 'TEXTAREA') return; e.preventDefault(); const g = await inc.fromTransfer(e.clipboardData); g ? open(g.name, g.buf) : say(NOPE) })
+addEventListener('dragover', e => e.preventDefault())
+addEventListener('drop', async e => { e.preventDefault(); const g = await inc.fromTransfer(e.dataTransfer); if (g) open(g.name, g.buf) })
+$('home').onclick = async () => { await flush(); await recents(); $('welcome').hidden = false }
+async function recents() {
+  const l = await store.list().catch(() => [])
+  ;(document.querySelector('#welcome h2') as HTMLElement).hidden = !l.length
+  $('recent').replaceChildren(...l.map(r => {
+    const li = document.createElement('li'), b = document.createElement('button'), s = document.createElement('span'), d = document.createElement('small'), x = document.createElement('button')
+    s.textContent = r.name; d.textContent = `${new Date(r.time).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}　${(r.size / 1048576).toFixed(1)} MB`
+    b.append(s, d); b.onclick = async () => { if (opened && rec?.id === r.id) { $('welcome').hidden = true; return } const buf = await store.data(r.id); buf ? open(r.name, buf) : say('这张图的副本不见了，请重新从微信打开。') }
+    x.className = 'x'; x.textContent = '×'; x.setAttribute('aria-label', '从列表移除')
+    x.onclick = async () => { if (x.textContent === '×') { x.textContent = '删?'; setTimeout(() => { x.textContent = '×' }, 2500); return } if (rec?.id === r.id) { rec = null; opened = false } await store.drop(r.id); recents() }
+    li.append(b, x); return li
+  }))
+}
+
+// ---------- 布局页 ----------
+function layouts() { const o: { n: string; k: number }[] = []; for (const l of db().objects.layout.newIterator()) o.push({ n: l.layoutName, k: l.tabOrder ?? 0 }); return o.sort((a, b) => a.k - b.k).map(x => x.n) }
+function currentLayout() { for (const l of db().objects.layout.newIterator()) if (l.blockTableRecordId === cad.curView.activeLayoutBtrId) return l.layoutName as string; return 'Model' }
+const hiddenLayers = new Set<any>()
+function showPlotOnly(on: boolean) {
+  const set = (l: any, off: boolean) => { l.isOff = off; (cad.curView as any).updateLayer(l, { isOff: off }) }
+  hiddenLayers.forEach(l => set(l, false)); hiddenLayers.clear()
+  if (on) for (const l of db().tables.layerTable.newIterator()) if (!l.isOff && !l.isPlottable) { hiddenLayers.add(l); set(l, true) }
+}
+async function goLayout(n: string) {
+  $('busy').hidden = false
+  try {
+    showPlotOnly(n !== 'Model'); (acdbHostApplicationServices() as any).layoutManager.setCurrentLayout(n)
+    await cad.curView.waitUntilIdle(20000); layoutName = n; M.pick(null); applyBg(); fit(); remember()
+  } finally { $('busy').hidden = true }
+}
+const fit = () => { cad.curView.zoomToFitDrawing(); if (layoutName !== 'Model') { const c = area(); look({ ...c, w: c.w * 1.1, h: c.h * 1.1 }) } }
+
+// ---------- 更多 ----------
+$('more').onclick = () => {
+  const s = $<HTMLDialogElement>('sheet'), src = rec?.src ?? 0
+  const group = (title: string, items: [string, boolean, () => void][]) => { const h = document.createElement('h3'), d = document.createElement('div'); h.textContent = title; d.append(...items.map(([t, on, f]) => { const b = document.createElement('button'); b.textContent = t; b.classList.toggle('on', on); b.onclick = () => { s.close(); f() }; return b })); return [h, d] }
+  const setSrc = (n: number) => () => { rec!.src = n; applyUnits(); remember() }
+  const ls = layouts()
+  s.replaceChildren(
+    ...(ls.length > 1 ? group('页面', ls.map(n => [n === 'Model' ? '模型' : n, n === layoutName, () => goLayout(n)])) : []),
+    ...group('图纸本身的单位（尺寸不对时再改）', [['自动', !src, setSrc(0)], ['毫米', src === 4, setSrc(4)], ['英寸', src === 1, setSrc(1)]]),
+    ...group('底色', [['黑', dark, () => { dark = true; keep('black', '1'); applyBg() }], ['白', !dark, () => { dark = false; keep('black', '0'); applyBg() }]]),
+    ...group('其他', [['发送画面图片', false, shot], ['清除全部标记', false, () => { if (M.marks.length) { M.snap(); M.marks.length = 0; M.pick(null); M.done() } }]]))
+  s.showModal()
+}
+for (const id of ['sheet', 'msg']) $(id).addEventListener('click', e => { if (e.target === e.currentTarget) (e.currentTarget as HTMLDialogElement).close() })
+async function shot() {
+  M.pick(null); await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
+  const c = cad.curView.canvas, o = document.createElement('canvas'), x = o.getContext('2d')!, r = $('cad').getBoundingClientRect()
+  o.width = c.width; o.height = c.height; x.drawImage(c, 0, 0)
+  const g = document.getElementById('marks')!.cloneNode(true) as SVGElement; g.setAttribute('xmlns', 'http://www.w3.org/2000/svg'); g.setAttribute('width', String(c.width)); g.setAttribute('height', String(c.height)); g.setAttribute('viewBox', `0 0 ${r.width} ${r.height}`)
+  const im = new Image(); im.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(new XMLSerializer().serializeToString(g)); await im.decode(); x.drawImage(im, 0, 0, o.width, o.height)
+  const file = new File([await new Promise<Blob>(k => o.toBlob(b => k(b!), 'image/png'))], $('name').textContent!.replace(/\.\w+$/, '') + '.png', { type: 'image/png' })
+  if (navigator.canShare?.({ files: [file] })) navigator.share({ files: [file] }).catch(() => {})
+  else { const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = file.name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 9000) }
+}
+
+// ---------- 工具 ----------
+const HINT: Record<string, string[]> = { dim: ['按住找第一点，松手确定', '按住找第二点，松手确定', '往旁边拉出尺寸线，松手固定'], ink: ['单指写画，双指移动缩放'], text: ['点一下要放字的位置'], view: [''] }
+let draft: { a?: P; b?: P } = {}
+function hint() { $('hint').textContent = opened ? HINT[tool][tool === 'dim' ? (draft.b ? 2 : draft.a ? 1 : 0) : 0] : '' }
+function buttons() { $('del').hidden = !M.picked; document.querySelectorAll<HTMLElement>('#tools [data-t]').forEach(b => b.classList.toggle('on', b.dataset.t === tool)) }
+function setTool(t: string) { tool = t; draft = {}; M.setLive(null); M.setCross(null); if (t !== 'view') M.pick(null); $('loupe').hidden = true; hint(); buttons() }
+document.querySelectorAll<HTMLElement>('#tools [data-t]').forEach(b => (b.onclick = () => opened && setTool(b.dataset.t!)))
+$('undo').onclick = () => { if (draft.a) { draft = draft.b ? { a: draft.a } : {}; M.setLive(null); hint() } else M.undo(); buttons() }
+$('fit').onclick = () => { if (opened) { fit(); remember() } }
+$('del').onclick = () => { if (M.picked) M.remove(M.picked) }
+
+// ---------- 吸附和放大镜 ----------
+const MODE: Record<number, string> = { 1: '端点', 2: '中点', 3: '圆心', 4: '节点', 5: '象限点', 6: '交点', 7: '插入点', 8: '垂足', 9: '切点', 10: '最近点', 11: '中心' }
+let resolver: any = null, resolverView: any = null
+function snapAt(s: P, from?: P): { p: P; type: string } {
+  const v = cad.curView, w = v.screenToWorld(s)
+  if (resolverView !== v) { resolver = new AcEdOsnapResolver(v as any); resolverView = v }
+  try {
+    const r = resolver.resolve({ cursorWcs: w, lastPoint: from ? { ...from, z: 0 } : undefined, hitRadiusPx: 18 })
+    if (r) return { p: { x: r.x, y: r.y }, type: MODE[r.type] ?? '吸附' }
+  } catch (e) { console.warn('吸附', e) }
+  return { p: { x: w.x, y: w.y }, type: '' }
+}
+const lens = $<HTMLCanvasElement>('loupe'), lx = lens.getContext('2d')!
+function loupe(finger: P, c: { p: P; type: string }) {
+  const v = cad.curView, s = v.worldToScreen(c.p), cv = v.canvas, r = $('cad').getBoundingClientRect(), k = cv.width / r.width, Z = 3, half = 140 / Z / 2
+  lens.hidden = false
+  // 放在手指上方，靠边时换到旁边，别被手挡住
+  const top = finger.y > 190; lens.style.left = Math.max(4, Math.min(r.width - 144, finger.x - (top ? 70 : finger.x > r.width / 2 ? 200 : -60))) + 'px'; lens.style.top = Math.max(4, top ? finger.y - 190 : finger.y - 40) + 'px'
+  lx.fillStyle = dark ? '#000' : '#fff'; lx.fillRect(0, 0, 280, 280)
+  lx.imageSmoothingEnabled = false; lx.drawImage(cv, (s.x - half) * k, (s.y - half) * k, half * 2 * k, half * 2 * k, 0, 0, 280, 280)
+  lx.strokeStyle = c.type ? '#30d158' : dark ? '#fff' : '#000'; lx.lineWidth = 2.5; lx.beginPath(); lx.moveTo(140, 96); lx.lineTo(140, 184); lx.moveTo(96, 140); lx.lineTo(184, 140); lx.stroke()
+  if (c.type) { lx.lineWidth = 4; lx.strokeRect(124, 124, 32, 32); lx.font = '600 26px -apple-system,PingFang SC,sans-serif'; lx.textAlign = 'center'; lx.lineWidth = 6; lx.strokeStyle = dark ? '#000' : '#fff'; lx.strokeText(c.type, 140, 238); lx.fillStyle = '#30d158'; lx.fillText(c.type, 140, 238) }
+}
+
+// ---------- 手势：看图时单指移动、双指缩放、双击放大；其他工具单指干活、双指照样移动缩放 ----------
+const stage = $('stage'), fingers = new Map<number, P>()
+type Job = { type: 'pan' | 'dim' | 'pull' | 'ink' | 'text' | 'grip' | 'pinch' | 'none'; down: P; w: P; moved: boolean; grip?: M.Grip; before?: string; t: number }
+let job: Job | null = null, tap: { p: P; t: number } | null = null, pinch: { d: number; mid: P } | null = null
+const pos = (e: PointerEvent): P => { const r = $('cad').getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top } }
+const eat = (e: Event) => { e.preventDefault(); e.stopImmediatePropagation() }
+const W = (s: P): P => { const w = cad.curView.screenToWorld(s); return { x: w.x, y: w.y } }
+const two = () => { const [a, b] = [...fingers.values()]; return { d: Math.hypot(a.x - b.x, a.y - b.y), mid: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 } } }
+/** 屏幕上 from 处的图纸点挪到 to，同时放大 k 倍 */
+function shift(from: P, to: P, k = 1) {
+  const c = area(), r = $('cad').getBoundingClientRect(), w0 = W(from), w = c.w / k, h = c.h / k
+  if (!(w > 1e-9) || w > 1e12) return
+  look({ cx: w0.x - (to.x / r.width - 0.5) * w, cy: w0.y + (to.y / r.height - 0.5) * h, w, h }); remember()
+}
+function abandon() {
+  if (job?.type === 'grip' && job.before) { const i = M.marks.indexOf(job.grip!.m); if (i >= 0) { Object.assign(M.marks[i], JSON.parse(job.before)); M.redraw() } }
+  if (job?.type === 'ink' || job?.type === 'dim') M.setLive(null)
+  M.setCross(null); $('loupe').hidden = true
+}
+stage.addEventListener('pointerdown', e => {
+  eat(e); if (!opened) return
+  const p = pos(e); fingers.set(e.pointerId, p); try { stage.setPointerCapture(e.pointerId) } catch {}
+  if (fingers.size === 2) { abandon(); job = { type: 'pinch', down: p, w: p, moved: true, t: 0 }; pinch = two(); return }
+  if (fingers.size > 2) return
+  const w = W(p), base = { down: p, w, moved: false, t: e.timeStamp }
+  if (tool === 'dim') { job = { ...base, type: draft.b ? 'pull' : 'dim' }; aim(p) }
+  else if (tool === 'ink') { job = { ...base, type: 'ink' }; M.setLive({ k: 'ink', layout: layoutName, pts: [w] }) }
+  else if (tool === 'text') job = { ...base, type: 'text' }
+  else { const g = M.picked ? M.hit(p) : null; job = g && g.m === M.picked ? { ...base, type: 'grip', grip: g, before: JSON.stringify(g.m) } : { ...base, type: 'pan' } }
+}, true)
+function aim(p: P) {
+  if (draft.b) { M.setLive({ k: 'dim', layout: layoutName, a: draft.a!, b: draft.b, at: W(p) }); return }
+  const c = snapAt(p, draft.a); M.setCross(c)
+  if (draft.a) M.setLive({ k: 'dim', layout: layoutName, a: draft.a, b: c.p, at: c.p })
+  loupe(p, c)
+}
+stage.addEventListener('pointermove', e => {
+  eat(e); if (!fingers.has(e.pointerId) || !job) return
+  const p = pos(e), was = fingers.get(e.pointerId)!; fingers.set(e.pointerId, p)
+  if (job.type === 'pinch') { if (fingers.size < 2) return; const n = two(); shift(pinch!.mid, n.mid, pinch!.d > 8 ? n.d / pinch!.d : 1); pinch = n; return }
+  if (!job.moved && Math.hypot(p.x - job.down.x, p.y - job.down.y) < (job.type === 'dim' || job.type === 'pull' ? 0 : 7)) return
+  if (!job.moved && job.type === 'pan') { job.moved = true; shift(job.down, p); return }
+  job.moved = true
+  if (job.type === 'pan') shift(was, p)
+  else if (job.type === 'dim' || job.type === 'pull') aim(p)
+  else if (job.type === 'ink') { const l = M.live as any; for (const c of (e.getCoalescedEvents?.().length ? e.getCoalescedEvents() : [e])) l.pts.push(W(pos(c as PointerEvent))); M.setLive(l) }
+  else if (job.type === 'grip') {
+    const g = job.grip!, m = g.m as any, w = W(p)
+    if (g.key === 'a' || g.key === 'b') { const c = snapAt(p, g.key === 'a' ? m.b : m.a); m[g.key] = c.p; M.setCross(c); loupe(p, c) }
+    else if (g.key === 'all') { const o = JSON.parse(job.before!); m.pts = o.pts.map((q: P) => ({ x: q.x + w.x - job!.w.x, y: q.y + w.y - job!.w.y })) }
+    else { const o = JSON.parse(job.before!)[g.key]; m[g.key] = { x: o.x + w.x - job.w.x, y: o.y + w.y - job.w.y } }
+    M.redraw()
+  }
+}, true)
+stage.addEventListener('pointerup', async e => {
+  eat(e); if (!fingers.delete(e.pointerId) || !job) return
+  const p = pos(e), j = job
+  // 双指抬起一根：剩下那根不接着干活，免得误画
+  if (j.type === 'pinch' || j.type === 'none') { job = fingers.size ? { ...j, type: 'none' } : null; return }
+  job = null
+  if (j.type === 'dim') {
+    const c = snapAt(p, draft.a); M.setCross(null); $('loupe').hidden = true
+    if (!draft.a) draft = { a: c.p }
+    else if (Math.hypot(c.p.x - draft.a.x, c.p.y - draft.a.y) > 1e-9) { draft.b = c.p; M.setLive({ k: 'dim', layout: layoutName, a: draft.a, b: c.p, at: c.p }) }
+    hint()
+  } else if (j.type === 'pull') { M.setLive(null); M.add({ k: 'dim', layout: layoutName, a: draft.a!, b: draft.b!, at: W(p) }); draft = {}; hint() }
+  else if (j.type === 'ink') { const l = M.live as any; M.setLive(null); if (l?.pts.length > 1) M.add(l) }
+  else if (j.type === 'text') { const s = await askText(); if (s) { M.add({ k: 'text', layout: layoutName, p: j.w, s }); setTool('view') } }
+  else if (j.type === 'grip') {
+    M.setCross(null); $('loupe').hidden = true
+    if (j.moved) { const now = JSON.stringify(j.grip!.m); Object.assign(j.grip!.m, JSON.parse(j.before!)); M.snap(); Object.assign(j.grip!.m, JSON.parse(now)); M.done() }
+    else if (j.grip!.m.k === 'text') { const m = j.grip!.m, s = await askText(m.s); if (s) { M.snap(); m.s = s; M.done() } }
+  } else if (!j.moved) {
+    if (tap && e.timeStamp - tap.t < 320 && Math.hypot(tap.p.x - p.x, tap.p.y - p.y) < 30) { tap = null; const r = $('cad').getBoundingClientRect(); shift(p, { x: r.width / 2, y: r.height / 2 }, 2.5); return }
+    tap = { p, t: e.timeStamp }; M.pick(M.hit(p)?.m ?? null); buttons()
+  }
+}, true)
+stage.addEventListener('pointercancel', e => { eat(e); fingers.delete(e.pointerId); abandon(); job = fingers.size && job ? { ...job, type: 'none' } : null }, true)
+stage.addEventListener('wheel', e => { eat(e); if (opened) { const p = pos(e as any); shift(p, p, Math.exp(-e.deltaY * 0.0015)) } }, { capture: true, passive: false })
+for (const t of ['touchstart', 'touchmove', 'touchend', 'mousedown', 'mousemove', 'mouseup', 'click', 'dblclick', 'contextmenu']) stage.addEventListener(t, eat, { capture: true, passive: false })
+document.addEventListener('gesturestart', e => e.preventDefault())
+function askText(v = '') {
+  const d = $<HTMLDialogElement>('ask'), a = d.querySelector('textarea')!; a.value = v; d.returnValue = ''; d.showModal(); a.focus()
+  return new Promise<string>(k => d.addEventListener('close', () => k(d.returnValue === 'ok' ? a.value.trim() : ''), { once: true }))
+}
+
+// ---------- 折叠、展开、旋转：原来看的那一块留在画面中间 ----------
+let seen: ReturnType<typeof area> | null = null, size = ''
+const track = () => {
+  const r = $('cad').getBoundingClientRect(), now = r.width + 'x' + r.height
+  if (opened && $('busy').hidden) {
+    if (size && now !== size && seen) { const keepView = seen; abandon(); fingers.clear(); job = null; setTimeout(() => { look(keepView); M.redraw() }, 60); setTimeout(() => { look(keepView); seen = keepView; size = now }, 260); size = now; seen = null; return void setTimeout(track, 300) }
+    seen = area()
+  }
+  size = now; requestAnimationFrame(track)
+}
+track()
+
+// ---------- 启动 ----------
+buttons(); recents()
+const direct = inc.fromHash()
+const arrive = (g: inc.Got | null | undefined) => { if (g) open(g.name, g.buf); else if (g === null) say('图纸没有完整传过来。\n点「粘贴打开微信图纸」就能打开。') }
+addEventListener('hashchange', () => arrive(inc.fromHash()))
+const next = sessionStorage.getItem('next'), broke = pref('opening', '')
+sessionStorage.removeItem('next'); localStorage.removeItem('dwg.opening')
+if (direct !== undefined) arrive(direct)
+else if (next) {
+  $('busy').hidden = false
+  Promise.all([store.get(next), store.data(next)]).then(([r, buf]) => { if (r && buf) return open(r.name, buf); $('busy').hidden = true })
+} else if (broke) say(`上次打开「${broke}」时手机内存不够，页面被系统关掉了。\n关掉其他 App 再试一次。`)
+if ('serviceWorker' in navigator)
+  navigator.serviceWorker.register('./sw.js').then(() => navigator.serviceWorker.ready).then(() => { $('ready').textContent = '已存到手机，没网也能用。图纸只留在这台手机里。' }).catch(() => {})
+navigator.storage?.persist?.()
+Object.assign(window as any, { lab: { cad, open, goLayout, layouts, setTool, fit, area, look, snapAt, M, inc, missed: () => cad.curView.missedData }, labReady: true })
