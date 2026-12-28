@@ -16,7 +16,8 @@ let undoStack: string[] = [], cad: any, svg: SVGSVGElement, layout = () => '', l
 export const setLive = (m: Mark | null) => { live = m; dirty = true }
 /** 已经定好的第一点 */
 export let pin: P | null = null
-export const setPin = (p: P | null) => { pin = p; dirty = true }
+let pinSnapping = true
+export const setPin = (p: P | null, snapping = true) => { pin = p; pinSnapping = snapping; dirty = true }
 export const setCross = (c: typeof cross) => { cross = c; dirty = true }
 /** 手指附近能吸住的点 */
 let dots: P[] = []
@@ -125,8 +126,8 @@ function render() {
   last = sig; dirty = false
   const kids = [...here(), ...(live ? [live] : [])].map(draw).filter(g => !!g) as Element[]
   for (const d of dots) { const p = S(d); kids.push(el('circle', { cx: p.x, cy: p.y, r: 4, stroke: '#30d158', 'stroke-width': 1.8, fill: light() ? '#fff' : '#000' })) }
-  if (pin) { const p = S(pin); kids.push(el('circle', { cx: p.x, cy: p.y, r: 11, stroke: '#30d158', 'stroke-width': 2.5, fill: 'none' }), el('circle', { cx: p.x, cy: p.y, r: 3, fill: '#30d158', stroke: 'none' })) }
-  if (cross) { const p = S(cross.p); kids.push(el('path', { d: `M${p.x - 14} ${p.y}H${p.x + 14}M${p.x} ${p.y - 14}V${p.y + 14}`, stroke: cross.type ? '#30d158' : '#fff', 'stroke-width': 1.5 })); if (cross.type) kids.push(el('rect', { x: p.x - 7, y: p.y - 7, width: 14, height: 14, stroke: '#30d158', 'stroke-width': 2.5, fill: 'none' })) }
+  if (pin) { const p = S(pin), c = pinSnapping ? '#30d158' : light() ? '#000' : '#fff'; kids.push(el('circle', { cx: p.x, cy: p.y, r: 11, stroke: c, 'stroke-width': 2.5, fill: 'none' }), el('circle', { cx: p.x, cy: p.y, r: 3, fill: c, stroke: 'none' })) }
+  if (cross) { const p = S(cross.p); kids.push(el('path', { d: `M${p.x - 14} ${p.y}H${p.x + 14}M${p.x} ${p.y - 14}V${p.y + 14}`, stroke: cross.type ? '#30d158' : !pinSnapping && light() ? '#000' : '#fff', 'stroke-width': 1.5 })); if (cross.type) kids.push(el('rect', { x: p.x - 7, y: p.y - 7, width: 14, height: 14, stroke: '#30d158', 'stroke-width': 2.5, fill: 'none' })) }
   svg.replaceChildren(...kids)
 }
 const seg = (m: P, a: P, b: P) => { const x = b.x - a.x, y = b.y - a.y, t = Math.max(0, Math.min(1, ((m.x - a.x) * x + (m.y - a.y) * y) / (x * x + y * y || 1))); return Math.hypot(m.x - a.x - x * t, m.y - a.y - y * t) }
