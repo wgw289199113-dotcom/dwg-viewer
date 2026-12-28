@@ -8,7 +8,7 @@ import * as M from './marks'
 import type { Mark, P } from './marks'
 import * as store from './store'
 import * as inc from './incoming'
-import { setup } from './snap'
+import { indexCentres, setup } from './snap'
 import type { Hit } from './snap'
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T
@@ -136,6 +136,7 @@ async function open(name: string, buf: ArrayBuffer, saved?: store.Rec) {
     if (old?.view?.every(Number.isFinite)) { const [cx, cy, w, h] = old.view; look({ cx, cy, w, h }) }
     M.load((old?.marks as Mark[]) ?? [])
     $('name').textContent = name; $('welcome').hidden = true; setTool('view')
+    setTimeout(() => { if (opened) indexCentres(db()) }, 300)
     return true
   } catch (e: any) {
     say(`这张图打不开：${name}\n\n${e.message ?? e}`); $('welcome').hidden = false; recents()
@@ -227,16 +228,17 @@ async function shot() {
 }
 
 // ---------- 工具 ----------
+let miss = false
 let tint: M.Tint = pref('tint', 'red') === 'blue' ? 'blue' : 'red'
 let first: Hit | null = null, lesson = +pref('lesson', '0')
-const { snapAt, pair, px } = setup(() => cad.curView)
+const { snapAt, around, pair, px } = setup(() => cad.curView)
 /** 底下那一条：现在该干什么、量出多少、怎么改 */
 function buttons() {
   document.querySelectorAll<HTMLElement>('#tools [data-t]').forEach(b => b.classList.toggle('on', b.dataset.t === tool))
   const m = M.picked, d = (M.live?.k === 'dim' ? M.live : m?.k === 'dim' ? m : null) as any
   $('val').textContent = d ? M.label(d) : ''
   $('hint').textContent = !opened ? '' : d ? (d !== m ? '松手就量好' : lesson < 4 ? '拖圆点改位置，拖数字挪开' : '') : m ? '' :
-    tool === 'dim' ? (first ? '再点第二个点' : '点一下要量的点，按住可放大对准') : tool === 'ink' ? '单指写画，双指移动缩放' : tool === 'text' ? '点一下要放字的位置' : ''
+    tool === 'dim' ? (miss ? '这里没有点，靠近线或角再点' : first ? (first.type ? `已吸住${first.type === "线上" ? "这条线" : first.type}，再点第二个点` : "这里没吸到点，再点第二个点") : '点图上的角或线，滑动手指找点，双指移图') : tool === 'ink' ? '单指写画，双指移动缩放' : tool === 'text' ? '点一下要放字的位置' : ''
   $('del').hidden = !m; $('redo').hidden = !(tool === 'dim' && first && !m)
   // 两点既不平也不直时，才需要选量哪个方向
   const u = d ? px() : 1; $('dir').hidden = !(m && d === m && Math.abs(d.a.x - d.b.x) > 2 * u && Math.abs(d.a.y - d.b.y) > 2 * u)
@@ -246,7 +248,7 @@ function buttons() {
   $('act').hidden = !$('val').textContent && !$('hint').textContent && !m
 }
 function setFirst(h: Hit | null) { first = h; M.setPin(h?.p ?? null); M.setLive(null) }
-function setTool(t: string) { tool = t; setFirst(null); M.setCross(null); M.pick(null); $('loupe').hidden = true; buttons() }
+function setTool(t: string) { tool = t; miss = false; setFirst(null); M.setCross(null); M.pick(null); $('loupe').hidden = true; buttons() }
 document.querySelectorAll<HTMLElement>('#dir button').forEach(b => (b.onclick = () => { const m = M.picked; if (m?.k !== 'dim') return; M.snap(); m.dir = (b.dataset.d || undefined) as any; m.at = M.place(m); M.done() }))
 document.querySelectorAll<HTMLElement>('#tint button').forEach(b => (b.onclick = () => {
   const m = M.picked; tint = b.dataset.c as M.Tint; keep('tint', tint)
@@ -283,6 +285,7 @@ function loupe(finger: P, target: P, c: Hit) {
   lx.imageSmoothingEnabled = false; lx.drawImage(cv, (target.x - half) * kx, (target.y - half) * ky, half * 2 * kx, half * 2 * ky, 0, 0, 300, 300)
   const line = (w: number, col: string, f: () => void) => { lx.beginPath(); f(); lx.lineWidth = w; lx.strokeStyle = col; lx.stroke() }
   const o = first && job?.type !== 'pin' ? at(v.worldToScreen(M.pin ?? first.p)) : null
+  for (const d of around(target, half * 1.4)) { const q = at(v.worldToScreen(d)); line(3, '#30d158', () => lx.arc(q.x, q.y, 7, 0, 7)) }
   if (o) line(3, '#ff9f0a', () => { lx.moveTo(o.x, o.y); lx.lineTo(t.x, t.y) })
   for (const [w, col] of [[5, dark ? '#000' : '#fff'], [2, dark ? '#fff' : '#000']] as const) line(w, col, () => { lx.moveTo(150, 126); lx.lineTo(150, 174); lx.moveTo(126, 150); lx.lineTo(174, 150) })
   if (c.type) { line(5, '#30d158', () => lx.rect(t.x - 14, t.y - 14, 28, 28)); lx.font = '600 28px -apple-system,PingFang SC,sans-serif'; lx.textAlign = 'center'; lx.lineWidth = 7; lx.strokeStyle = dark ? '#000' : '#fff'; lx.strokeText(c.type, 150, 262); lx.fillStyle = '#30d158'; lx.fillText(c.type, 150, 262) }
@@ -290,7 +293,7 @@ function loupe(finger: P, target: P, c: Hit) {
 
 // ---------- 手势 ----------
 // 看图：单指移动、双指缩放、双击放大。
-// 测量：点一下定点；按住出放大镜，对准后松手；直接滑是移动图；选中的尺寸可以拖圆点、拖数字。
+// 测量：点一下定点，自动吸到附近的点；按住或滑动出放大镜，对准后松手；移图用双指；选中的尺寸可以拖圆点、拖数字。
 // 手写打字：单指干活，双指照样移动缩放。
 const stage = $('stage'), fingers = new Map<number, P>()
 type Job = { type: 'pan' | 'poke' | 'aim' | 'pin' | 'ink' | 'text' | 'grip' | 'pinch' | 'none'; down: P; w: P; moved: boolean; grip?: M.Grip; before?: string; t: number; to?: P; last?: number }
@@ -310,7 +313,7 @@ function abandon() {
   clearTimeout(holdTimer)
   if (job?.type === 'grip' && job.before) { const i = M.marks.indexOf(job.grip!.m); if (i >= 0) { delete (M.marks[i] as any).dir; Object.assign(M.marks[i], JSON.parse(job.before)); M.redraw() } }
   if (job?.type === 'ink' || job?.type === 'aim' || job?.type === 'pin') { M.setLive(null); M.setPin(first?.p ?? null) }
-  M.setCross(null); $('loupe').hidden = true
+  M.setCross(null); M.setDots([]); $('loupe').hidden = true
 }
 function stopGesture() {
   abandon()
@@ -322,9 +325,11 @@ function creep(p: P, was: P, t: number) {
   const j = job!, d = Math.hypot(p.x - was.x, p.y - was.y), k = Math.max(0.35, Math.min(1, d / Math.max(1, t - (j.last ?? t - 16)) / 0.35)), r = $('cad').getBoundingClientRect()
   j.to = { x: Math.max(0, Math.min(r.width, j.to!.x + (p.x - was.x) * k)), y: Math.max(0, Math.min(r.height, j.to!.y + (p.y - was.y) * k)) }; j.last = t
 }
+let trail: { p: P; t: number }[] = []
 let aimed: { a: P; b: Hit } | null = null
 function aim(p: P) {
-  const j = job!, c = snapAt(j.to!, 13)
+  const j = job!, c = snapAt(j.to!, 24, 12)
+  M.setDots(around(j.to!))
   if (j.type === 'pin') { aimed = { a: c.p, b: c }; M.setPin(c.p) }
   else if (j.type === 'grip') {
     const m = j.grip!.m as any, o = j.grip!.key === 'a' ? 'b' : 'a', n = pair({ p: m[o], type: '端点' }, c, true)
@@ -355,10 +360,12 @@ stage.addEventListener('pointerdown', e => {
     else if (q && Math.hypot(q.x - p.x, q.y - p.y) < 14) job = { ...base, type: 'pin', to: { x: q.x, y: q.y } }
     else job = { ...base, type: tool === 'dim' ? 'poke' : 'pan' }
     if (job.type === 'grip' && (g!.key === 'a' || g!.key === 'b')) { const o = cad.curView.worldToScreen((g!.m as any)[g!.key]); job.to = { x: o.x, y: o.y } }
-    clearTimeout(holdTimer)
+    clearTimeout(holdTimer); miss = false
+    // 手指一放下就标出附近能吸的点，和会吸住的那一个
+    if (job.type === 'poke') { const c = snapAt(p); M.setDots(around(p)); if (c.type) M.setCross(c) }
     if (job.type === 'poke') holdTimer = window.setTimeout(() => {
       if (job?.type !== 'poke' || job.moved) return
-      job.type = 'aim'; job.to = job.down
+      job.type = 'aim'; job.to = job.down; trail = []
       aim(fingers.values().next().value!)
     }, HOLD)
   }
@@ -367,10 +374,12 @@ stage.addEventListener('pointermove', e => {
   eat(e); if (!fingers.has(e.pointerId) || !job) return
   const p = pos(e), was = fingers.get(e.pointerId)!; fingers.set(e.pointerId, p)
   if (job.type === 'pinch') { if (fingers.size < 2) return; const n = two(); shift(pinch!.mid, n.mid, pinch!.d > 8 ? n.d / pinch!.d : 1); pinch = n; return }
-  if (job.type === 'aim') { job.moved = true; creep(p, was, e.timeStamp); aim(p); return }
+  if (job.type === 'aim') { job.moved = true; job.to = p; trail.push({ p, t: e.timeStamp }); if (trail.length > 40) trail.shift(); aim(p); return }
   const slop = job.type === 'poke' && e.pointerType === 'touch' ? 11 : 7
   if (!job.moved && Math.hypot(p.x - job.down.x, p.y - job.down.y) < slop) return
-  if (!job.moved && (job.type === 'pan' || job.type === 'poke')) { clearTimeout(holdTimer); job.type = 'pan'; job.moved = true; shift(job.down, p); return }
+  // 测量时滑动手指是找点，点到哪吸到哪；移图用双指
+  if (job.type === 'poke') { clearTimeout(holdTimer); job.type = 'aim'; job.moved = true; job.to = p; trail = [{ p, t: e.timeStamp }]; aim(p); return }
+  if (!job.moved && job.type === 'pan') { clearTimeout(holdTimer); job.type = 'pan'; job.moved = true; shift(job.down, p); return }
   const start = !job.moved; job.moved = true
   if (job.type === 'pan') shift(was, p)
   else if (job.type === 'pin') { creep(p, start ? job.down : was, e.timeStamp); aim(p) }
@@ -388,9 +397,11 @@ stage.addEventListener('pointerup', async e => {
   const p = pos(e), j = job
   // 双指抬起一根：剩下那根不接着干活，免得误画
   if (j.type === 'pinch' || j.type === 'none') { job = fingers.size ? { ...j, type: 'none' } : null; return }
-  job = null; clearTimeout(holdTimer)
+  job = null; clearTimeout(holdTimer); M.setDots([]); M.setCross(null)
   if (j.type === 'aim' || (j.type === 'pin' && j.moved)) {
-    const c = snapAt(j.to!, 13); M.setCross(null); $('loupe').hidden = true
+    // 手指抬起时常会蹭一下：用抬手前一瞬间对准的位置
+    if (j.type === 'aim') { const q = trail.filter(o => e.timeStamp - o.t > 60).pop(); if (q && Math.hypot(q.p.x - j.to!.x, q.p.y - j.to!.y) < 10) j.to = q.p }
+    const c = snapAt(j.to!, 24, 12); M.setCross(null); $('loupe').hidden = true
     if (j.type === 'pin') { setFirst(c); buttons() } else put(c, true)
   } else if (tool === 'dim' && !j.moved && (j.type === 'poke' || j.type === 'pin' || j.type === 'grip')) {
     // 点到别的数字是选中它；点在选中尺寸的端点上，是从这里接着量
@@ -400,7 +411,7 @@ stage.addEventListener('pointerup', async e => {
     else if (!g || (q && Math.hypot(q.x - target.x, q.y - target.y) < 16)) {
       const c = snapAt(target)
       // 量完点一下空白处，只是取消选中
-      if (M.picked && !first && !c.type) M.pick(null); else put(c, false)
+      if (!c.type) { if (M.picked && !first) M.pick(null); else miss = true } else put(c, false)
     }
     buttons()
   }
@@ -482,4 +493,4 @@ if (sw) {
   $('ver').onclick = () => check(true)
 }
 navigator.storage?.persist?.()
-Object.assign(window as any, { lab: { cad, open, goLayout, layouts, setTool, fit, area, look, snapAt, pair, M, first: () => first, job: () => job, inc, missed: () => cad.curView.missedData }, labReady: true })
+Object.assign(window as any, { lab: { cad, open, goLayout, layouts, setTool, fit, area, look, snapAt, around, pair, M, first: () => first, job: () => job, inc, missed: () => cad.curView.missedData }, labReady: true })
