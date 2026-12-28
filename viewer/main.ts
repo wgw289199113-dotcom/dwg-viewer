@@ -227,6 +227,7 @@ async function shot() {
 }
 
 // ---------- 工具 ----------
+let tint: M.Tint = pref('tint', 'red') === 'blue' ? 'blue' : 'red'
 let first: Hit | null = null, lesson = +pref('lesson', '0')
 const { snapAt, pair, px } = setup(() => cad.curView)
 /** 底下那一条：现在该干什么、量出多少、怎么改 */
@@ -240,11 +241,18 @@ function buttons() {
   // 两点既不平也不直时，才需要选量哪个方向
   const u = d ? px() : 1; $('dir').hidden = !(m && d === m && Math.abs(d.a.x - d.b.x) > 2 * u && Math.abs(d.a.y - d.b.y) > 2 * u)
   document.querySelectorAll<HTMLElement>('#dir button').forEach(b => b.classList.toggle('on', b.dataset.d === (d?.dir ?? '')))
+  const tinted = m && m.k !== 'dim' ? m : null; $('tint').hidden = !opened || !(tinted || (!m && (tool === 'ink' || tool === 'text')))
+  document.querySelectorAll<HTMLElement>('#tint button').forEach(b => { const on = b.dataset.c === (tinted ? tinted.c ?? 'red' : tint); b.classList.toggle('on', on); b.setAttribute('aria-pressed', String(on)) })
   $('act').hidden = !$('val').textContent && !$('hint').textContent && !m
 }
 function setFirst(h: Hit | null) { first = h; M.setPin(h?.p ?? null); M.setLive(null) }
 function setTool(t: string) { tool = t; setFirst(null); M.setCross(null); M.pick(null); $('loupe').hidden = true; buttons() }
 document.querySelectorAll<HTMLElement>('#dir button').forEach(b => (b.onclick = () => { const m = M.picked; if (m?.k !== 'dim') return; M.snap(); m.dir = (b.dataset.d || undefined) as any; m.at = M.place(m); M.done() }))
+document.querySelectorAll<HTMLElement>('#tint button').forEach(b => (b.onclick = () => {
+  const m = M.picked; tint = b.dataset.c as M.Tint; keep('tint', tint)
+  if (m && m.k !== 'dim' && (m.c ?? 'red') !== tint) { M.snap(); m.c = tint; M.done() }
+  buttons()
+}))
 $('redo').onclick = () => { setFirst(null); buttons() }
 document.querySelectorAll<HTMLElement>('#tools [data-t]').forEach(b => (b.onclick = () => opened && setTool(b.dataset.t!)))
 $('undo').onclick = () => { first ? setFirst(null) : M.undo(); buttons() }
@@ -339,7 +347,7 @@ stage.addEventListener('pointerdown', e => {
   if (fingers.size === 2) { abandon(); job = { type: 'pinch', down: p, w: p, moved: true, t: 0 }; pinch = two(); buttons(); return }
   if (fingers.size > 2) return
   const w = W(p), base = { down: p, w, moved: false, t: e.timeStamp }
-  if (tool === 'ink') { job = { ...base, type: 'ink' }; M.setLive({ k: 'ink', layout: layoutName, pts: [w] }) }
+  if (tool === 'ink') { job = { ...base, type: 'ink' }; M.setLive({ k: 'ink', layout: layoutName, pts: [w], c: tint }) }
   else if (tool === 'text') job = { ...base, type: 'text' }
   else {
     const g = M.picked ? M.hit(p) : null, q = first && cad.curView.worldToScreen(first.p)
@@ -397,7 +405,7 @@ stage.addEventListener('pointerup', async e => {
     buttons()
   }
   else if (j.type === 'ink') { const l = M.live as any; M.setLive(null); if (l?.pts.length > 1) M.add(l) }
-  else if (j.type === 'text') { const s = await askText(); if (s) { M.add({ k: 'text', layout: layoutName, p: j.w, s }); setTool('view') } }
+  else if (j.type === 'text') { const s = await askText(); if (s) { M.add({ k: 'text', layout: layoutName, p: j.w, s, c: tint }); setTool('view') } }
   else if (j.type === 'grip') {
     M.setCross(null); $('loupe').hidden = true
     if (j.moved) { const now = JSON.stringify(j.grip!.m); Object.assign(j.grip!.m, JSON.parse(j.before!)); M.snap(); Object.assign(j.grip!.m, JSON.parse(now)); M.done() }

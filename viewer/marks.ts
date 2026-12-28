@@ -2,7 +2,9 @@ import { formatMeasurementLength } from '@mlightcad/cad-simple-viewer'
 import { paperNote } from './paper'
 /** 尺寸、手写、文字：位置跟着图纸走，线宽和字号按屏幕算。只存在手机里，不改原图 */
 export type P = { x: number; y: number }
-export type Mark = { layout: string } & ({ k: 'dim'; a: P; b: P; at: P; dir?: 'h' | 'v' } | { k: 'ink'; pts: P[] } | { k: 'text'; p: P; s: string })
+/** 手写和打字的颜色；没记颜色的旧标记算红色 */
+export type Tint = 'red' | 'blue'
+export type Mark = { layout: string } & ({ k: 'dim'; a: P; b: P; at: P; dir?: 'h' | 'v' } | { k: 'ink'; pts: P[]; c?: Tint } | { k: 'text'; p: P; s: string; c?: Tint })
 export type Grip = { m: Mark; key: 'a' | 'b' | 'at' | 'p' | 'all' }
 const NS = 'http://www.w3.org/2000/svg'
 const el = (n: string, at: Record<string, string | number>) => { const e = document.createElementNS(NS, n); for (const k in at) e.setAttribute(k, String(at[k])); return e }
@@ -91,7 +93,7 @@ export function place(d: { a: P; b: P; dir?: 'h' | 'v' }): P {
   const w = cad.curView.screenToWorld(t.x < 40 || t.y < 40 || t.x > svg.clientWidth - 40 || t.y > svg.clientHeight - 40 ? at(-base) : t); return { x: w.x, y: w.y }
 }
 function draw(m: Mark) {
-  const on = m === picked, c = on ? '#2997ff' : light() ? '#c04a00' : '#ff9f0a', halo = light() ? '#fff' : '#000', g = el('g', {})
+  const on = m === picked, c = m.k !== 'dim' ? (m.c === 'blue' ? (light() ? '#0064d2' : '#2997ff') : light() ? '#d70015' : '#ff3b30') : on ? '#2997ff' : light() ? '#c04a00' : '#ff9f0a', halo = light() ? '#fff' : '#000', g = el('g', {})
   const txt = (s: string, x: number, y: number, size: number, more = {}) => { const t = el('text', { x, y, fill: c, stroke: halo, 'stroke-width': 4, 'paint-order': 'stroke', 'font-size': size, 'font-weight': 600, 'font-family': '-apple-system,PingFang SC,sans-serif', ...more }); t.textContent = s; g.append(t) }
   if (m.k === 'dim') {
     const k = geo(m); if (!k) return null
@@ -106,8 +108,11 @@ function draw(m: Mark) {
     txt(word, n.c.x, n.c.y + 6, 18, { 'text-anchor': 'middle', ...turn, ...(on ? { fill: '#fff', stroke: 'none' } : {}) })
     if (on) { const h = knobs(k); for (const [o, n] of [[a, h.a], [b, h.b]]) g.append(el('path', { d: `M${o.x} ${o.y}L${n.x} ${n.y}`, stroke: c, 'stroke-width': 2, 'stroke-dasharray': '3 4' }), el('circle', { cx: o.x, cy: o.y, r: 4, fill: '#fff', stroke: c, 'stroke-width': 2 }), el('circle', { cx: n.x, cy: n.y, r: 13, fill: '#fff', stroke: c, 'stroke-width': 4 })) }
   } else if (m.k === 'ink') {
-    const s = m.pts.map(S); g.append(el('path', { d: 'M' + s.map(p => `${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join('L'), stroke: c, 'stroke-width': on ? 4.5 : 3, fill: 'none', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }))
-  } else m.s.split('\n').forEach((l, i) => { const p = S(m.p); txt(l, p.x, p.y + i * 25, 20) })
+    const s = m.pts.map(S), d = 'M' + s.map(p => `${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join('L')
+    // 选中时颜色不变，外面加一圈，不然蓝色的看不出选没选中
+    if (on) g.append(el('path', { d, stroke: light() ? '#8e8e93' : '#fff', 'stroke-width': 9, fill: 'none', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', opacity: .55 }))
+    g.append(el('path', { d, stroke: c, 'stroke-width': on ? 4 : 3, fill: 'none', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }))
+  } else m.s.split('\n').forEach((l, i) => { const p = S(m.p); txt(l, p.x, p.y + i * 25, 20, on ? { stroke: light() ? '#c7c7cc' : '#fff' } : {}) })
   return g
 }
 export const here = () => marks.filter(m => m.layout === layout())
