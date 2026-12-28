@@ -124,6 +124,29 @@ const offline = {
     writeFileSync(join(out, 'sw.js'), readFileSync(resolve(__dirname, 'tools/sw.js'), 'utf8').replace('__VER__', createHash('sha256').update(text).digest('hex').slice(0, 12)).replace('__LIST__', () => text))
   }
 }
+const openPatch = (...args: Parameters<typeof patch>) => {
+  const fix = patch(...args)
+  let applied = false
+  return {
+    ...fix,
+    buildStart() { applied = false },
+    transform(code: string, id: string) {
+      const result = fix.transform(code, id)
+      if (result) applied = true
+      return result
+    },
+    buildEnd(error?: Error) {
+      if (!error && !applied) throw new Error(`${fix.name}：没有找到要替换的引擎模块`)
+    }
+  }
+}
+const mobileOpenMemory = [
+  // 成功、失败和超时都结束专用解析 Worker。上游已转移输入缓冲。
+  openPatch('release-dwg-parser', /libredwg-converter\/lib\/AcDbLibreDwgConverter\.js$/, [
+    ['api.execute(data)\n                            // Release worker', 'api.execute(data).finally(() => api.destroy())', 1],
+    ['                        // Release worker\n                        api.destroy();\n', '', 1]
+  ])
+]
 export default defineConfig({
   cacheDir: resolve(__dirname, '.vite'),
   define: { __BUILD__: JSON.stringify(process.env.BUILD || new Date().toLocaleString('zh-CN', { timeZone: 'America/Los_Angeles', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false })) },
@@ -131,5 +154,5 @@ export default defineConfig({
   base: './',
   resolve: { alias: examplePeerPackageAliases(__dirname) },
   build: { target: 'safari17', outDir: resolve(__dirname, 'dist'), emptyOutDir: true, chunkSizeWarningLimit: 9000 },
-  plugins: [fixSpline, ...fixColors, measureRealSize, offline]
+  plugins: [fixSpline, ...fixColors, measureRealSize, ...mobileOpenMemory, offline]
 })

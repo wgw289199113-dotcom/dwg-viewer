@@ -1,6 +1,6 @@
 import './gl'
 import { AcApDocManager, AcApI18n, AcApSettingManager, AcEdOpenMode, MEASUREMENT_LENGTH_FORMAT_OPTIONS, setMeasurementUnitOverride } from '@mlightcad/cad-simple-viewer'
-import { AcDbDatabaseConverterManager, AcDbFileType, acdbHostApplicationServices } from '@mlightcad/data-model'
+import { AcDbDatabaseConverterManager, AcDbFileType, AcDbLinearUnits, acdbHostApplicationServices } from '@mlightcad/data-model'
 import { AcDbLibreDwgConverter } from '@mlightcad/libredwg-converter'
 import { fixInheritedLineMaterials, liftDarkColors } from './fixes'
 import { measureThroughViewports } from './paper'
@@ -28,6 +28,26 @@ AcApDocManager.createInstance({
 } as any)
 const cad = AcApDocManager.instance
 const db = () => cad.curDocument.database as any
+type OpenTiming = { start: number; parsed?: number; read?: number; drawn?: number }
+let openTiming: OpenTiming | null = null
+const converters = AcDbDatabaseConverterManager.instance
+for (const type of [AcDbFileType.DWG, AcDbFileType.DXF]) {
+  const converter = converters.get(type)
+  if (!converter) continue
+  const read = converter.read
+  converter.read = (data, database, options) => read.call(converter, data, database, {
+    ...options,
+    progress: async (pct, stage, status, detail) => {
+      if (openTiming && stage === 'PARSE') {
+        if (status === 'START') openTiming.start = performance.now()
+        if (status === 'END') openTiming.parsed = performance.now()
+      }
+      return options?.progress?.(pct, stage, status, detail)
+    }
+  })
+}
+cad.events.documentRead.addEventListener(() => { if (openTiming) openTiming.read = performance.now() })
+cad.events.initialSceneReady.addEventListener(() => { if (openTiming) openTiming.drawn = performance.now() })
 fixInheritedLineMaterials(cad.curView)
 measureThroughViewports(() => cad.curView)
 MEASUREMENT_LENGTH_FORMAT_OPTIONS.showApproximate = false
@@ -35,7 +55,7 @@ MEASUREMENT_LENGTH_FORMAT_OPTIONS.showApproximate = false
 // ---------- 状态 ----------
 let rec: store.Rec | null = null, opened = false, layoutName = 'Model', tool = 'view', origUnits = 0
 let unit = pref('unit', 'mm'), dark = pref('black', '1') === '1'
-let saveTimer = 0, used = false
+let saveTimer = 0, used = false, opening = false
 const box = (cx: number, cy: number, w: number, h: number) => ({ min: { x: cx - w / 2, y: cy - h / 2 }, max: { x: cx + w / 2, y: cy + h / 2 }, center: { x: cx, y: cy }, size: { x: w, y: h }, getCenter: (t: any) => t.set(cx, cy), getSize: (t: any) => t.set(w, h) }) as any
 const area = () => { const r = $('cad').getBoundingClientRect(), v = cad.curView, a = v.screenToWorld({ x: 0, y: r.height }), b = v.screenToWorld({ x: r.width, y: 0 }); return { cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2, w: b.x - a.x, h: b.y - a.y } }
 const look = (c: { cx: number; cy: number; w: number; h: number }) => cad.curView.zoomTo(box(c.cx, c.cy, c.w, c.h), 1)
@@ -57,35 +77,57 @@ function applyUnits() {
   const d = db(), src = rec?.src ?? 0
   // 图纸没写单位时按 MEASUREMENT 猜：0 英制，1 公制
   d.insunits = src || origUnits || (d.measurement === 0 ? 1 : 4)
-  setMeasurementUnitOverride(unit === 'in' ? { lengthUnit: 1, lunits: 2, luprec: 3 } : { lengthUnit: 4, lunits: 2, luprec: 1 })
+  setMeasurementUnitOverride(unit === 'in'
+    ? { lengthUnit: 1, lunits: AcDbLinearUnits.Fractional, luprec: 4 }
+    : { lengthUnit: 4, lunits: AcDbLinearUnits.Decimal, luprec: 1 })
+  if (opened) buttons()
   M.redraw()
 }
 const showUnit = () => document.querySelectorAll<HTMLElement>('#unit b').forEach(b => b.classList.toggle('on', b.dataset.u === unit))
-$('unit').onclick = () => { unit = unit === 'mm' ? 'in' : 'mm'; keep('unit', unit); showUnit(); if (opened) { applyUnits(); buttons() } }
+$('unit').onclick = () => { unit = unit === 'mm' ? 'in' : 'mm'; keep('unit', unit); showUnit(); if (opened) applyUnits() }
 showUnit()
 const applyBg = () => { cad.curView.backgroundColor = dark ? 0x000000 : 0xffffff; liftDarkColors(dark, cad.curView); M.redraw() }
 
 // ---------- 打开 ----------
-async function open(name: string, buf: ArrayBuffer) {
+async function open(name: string, buf: ArrayBuffer, saved?: store.Rec) {
+  if (opening) return false
   if (!inc.isDrawing(buf, name)) { say('这个文件不是 DWG 或 DXF 图纸。\n如果是从微信来的，请等它下载完再打开。'); return false }
-  await flush()
-  $('busy').hidden = false; await new Promise(r => setTimeout(r, 50))
+  opening = true
   let why = ''
   const onFail = (e: any) => { why = String(e.error?.message ?? e.error ?? e.phase) }
   cad.events.openFailed.addEventListener(onFail)
   try {
-    const id = await store.hash(buf), old = await store.get(id).catch(() => undefined)
+    await flush()
+    $('busy').hidden = false
+    await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+    const started = performance.now()
+    const id = saved?.id ?? await store.hash(buf), old = saved ?? await store.get(id).catch(() => undefined)
     const next: store.Rec = { ...old, id, name, size: buf.byteLength, time: Date.now() }
     // 先存副本再解析：大图万一让系统关掉页面，重开后还能在列表里找到
     const kept = await store.save(next, old ? undefined : buf).then(() => true, () => { say('手机存储空间不够，这张图能看，但不会留在最近列表里。'); return false })
+    performance.clearMeasures('开图/本地副本')
+    performance.measure('开图/本地副本', { start: started, end: performance.now() })
     // 换图时整页重来：引擎不会把上一张的内存还干净，连开几张手机会闪退
     if (used && kept) { sessionStorage.setItem('next', id); (cad.curView.canvas.getContext('webgl2') as any)?.getExtension('WEBGL_lose_context')?.loseContext(); location.reload(); await new Promise(() => {}) }
     used = true
     if (kept) localStorage.setItem('dwg.opening', name)
-    opened = false; M.load([])
-    const ok = await cad.openDocument(name, buf, { mode: AcEdOpenMode.Write, progressiveRendering: false } as any)
+    stopGesture(); setFirst(null); opened = false; M.load([])
+    performance.clearMeasures('开图/解析')
+    performance.clearMeasures('开图/建图元')
+    performance.clearMeasures('开图/出图')
+    const timing: OpenTiming = { start: performance.now() }
+    openTiming = timing
+    // 大 DXF 减少小批次通知，让解析器与渲染队列少调度几千次。
+    const largeDxf = /\.dxf$/i.test(name) && buf.byteLength >= 1024 * 1024
+    const ok = await cad.openDocument(name, buf, {
+      mode: AcEdOpenMode.Write, progressiveRendering: false, ...(largeDxf ? { minimumChunkSize: 128 } : {})
+    })
     if (!ok) throw new Error(why || '无法识别')
     await cad.curView.waitUntilIdle(90000)
+    const { start, parsed, read, drawn } = timing
+    if (parsed !== undefined) performance.measure('开图/解析', { start, end: parsed })
+    if (parsed !== undefined && read !== undefined) performance.measure('开图/建图元', { start: parsed, end: read })
+    if (read !== undefined) performance.measure('开图/出图', { start: read, end: drawn ?? performance.now() })
     rec = next; opened = true; origUnits = db().insunits ?? 0
     layoutName = currentLayout(); showPlotOnly(layoutName !== 'Model')
     applyUnits(); applyBg()
@@ -98,7 +140,7 @@ async function open(name: string, buf: ArrayBuffer) {
   } catch (e: any) {
     say(`这张图打不开：${name}\n\n${e.message ?? e}`); $('welcome').hidden = false; recents()
     return false
-  } finally { localStorage.removeItem('dwg.opening'); cad.events.openFailed.removeEventListener(onFail); $('busy').hidden = true }
+  } finally { opening = false; openTiming = null; localStorage.removeItem('dwg.opening'); cad.events.openFailed.removeEventListener(onFail); $('busy').hidden = true }
 }
 $('open').onclick = () => $('file').click()
 $<HTMLInputElement>('file').onchange = async e => {
@@ -132,7 +174,7 @@ async function recents() {
   $('recent').replaceChildren(...l.map(r => {
     const li = document.createElement('li'), b = document.createElement('button'), s = document.createElement('span'), d = document.createElement('small'), x = document.createElement('button')
     s.textContent = r.name; d.textContent = `${new Date(r.time).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}　${(r.size / 1048576).toFixed(1)} MB`
-    b.append(s, d); b.onclick = async () => { if (opened && rec?.id === r.id) { $('welcome').hidden = true; return } const buf = await store.data(r.id); buf ? open(r.name, buf) : say('这张图的副本不见了，请重新从微信打开。') }
+    b.append(s, d); b.onclick = async () => { if (opened && rec?.id === r.id) { $('welcome').hidden = true; return } const buf = await store.data(r.id); buf ? open(r.name, buf, r) : say('这张图的副本不见了，请重新从微信打开。') }
     x.className = 'x'; x.textContent = '×'; x.setAttribute('aria-label', '从列表移除')
     x.onclick = async () => { if (x.textContent === '×') { x.textContent = '删?'; setTimeout(() => { x.textContent = '×' }, 2500); return } if (rec?.id === r.id) { rec = null; opened = false } await store.drop(r.id); recents() }
     li.append(b, x); return li
@@ -149,6 +191,8 @@ function showPlotOnly(on: boolean) {
   if (on) for (const l of db().tables.layerTable.newIterator()) if (!l.isOff && !l.isPlottable) { hiddenLayers.add(l); set(l, true) }
 }
 async function goLayout(n: string) {
+  if (n === layoutName) return
+  stopGesture(); setFirst(null); M.pick(null); buttons()
   $('busy').hidden = false
   try {
     showPlotOnly(n !== 'Model'); (acdbHostApplicationServices() as any).layoutManager.setCurrentLayout(n)
@@ -210,15 +254,25 @@ $('del').onclick = () => { if (M.picked) M.remove(M.picked) }
 // ---------- 放大镜 ----------
 const lens = $<HTMLCanvasElement>('loupe'), lx = lens.getContext('2d')!
 function loupe(finger: P, target: P, c: Hit) {
-  const v = cad.curView, s = v.worldToScreen(c.p), cv = v.canvas, r = $('cad').getBoundingClientRect(), k = cv.width / r.width, Z = 3, half = 150 / Z / 2
+  const v = cad.curView, s = v.worldToScreen(c.p), cv = v.canvas, r = $('cad').getBoundingClientRect(), kx = cv.width / r.width, ky = cv.height / r.height
   lens.hidden = false
-  // 放在手指上方，靠边时换到旁边，别被手挡住
-  const y = Math.min(finger.y, target.y), top = y > 200
-  lens.style.left = Math.max(4, Math.min(r.width - 154, top ? finger.x - 75 : finger.x > r.width / 2 ? Math.min(finger.x, target.x) - 215 : Math.max(finger.x, target.x) + 65)) + 'px'; lens.style.top = Math.max(4, top ? y - 200 : y - 40) + 'px'
+  // 优先放在上方，空间不够就换边。候选框夹到图纸区内再检查遮挡。
+  const size = Math.min(150, r.width - 8, r.height - 8), gap = 40, Z = 3, half = size / Z / 2
+  lens.style.width = lens.style.height = size + 'px'
+  const choices = [
+    { x: finger.x - size / 2, y: Math.min(finger.y, target.y) - gap - size },
+    { x: Math.max(finger.x, target.x) + gap, y: finger.y - size / 2 },
+    { x: Math.min(finger.x, target.x) - gap - size, y: finger.y - size / 2 },
+    { x: finger.x - size / 2, y: Math.max(finger.y, target.y) + gap }
+  ].map(p => ({ x: Math.max(4, Math.min(r.width - size - 4, p.x)), y: Math.max(4, Math.min(r.height - size - 4, p.y)) }))
+  const clearance = (p: P, q: P) => Math.hypot(Math.max(p.x - q.x, q.x - p.x - size, 0), Math.max(p.y - q.y, q.y - p.y - size, 0))
+  const safe = choices.find(p => clearance(p, finger) >= gap - .5 && clearance(p, target) >= 12)
+  const spot = safe ?? choices.reduce((a, b) => clearance(a, finger) >= clearance(b, finger) ? a : b)
+  lens.style.left = spot.x + 'px'; lens.style.top = spot.y + 'px'
   // 十字是手指对着的位置，绿框是会吸到的点
-  const at = (q: P) => ({ x: 150 + (q.x - target.x) * Z * 2, y: 150 + (q.y - target.y) * Z * 2 }), t = at(s)
+  const at = (q: P) => ({ x: 150 + (q.x - target.x) * 150 / half, y: 150 + (q.y - target.y) * 150 / half }), t = at(s)
   lx.fillStyle = dark ? '#000' : '#fff'; lx.fillRect(0, 0, 300, 300)
-  lx.imageSmoothingEnabled = false; lx.drawImage(cv, (target.x - half) * k, (target.y - half) * k, half * 2 * k, half * 2 * k, 0, 0, 300, 300)
+  lx.imageSmoothingEnabled = false; lx.drawImage(cv, (target.x - half) * kx, (target.y - half) * ky, half * 2 * kx, half * 2 * ky, 0, 0, 300, 300)
   const line = (w: number, col: string, f: () => void) => { lx.beginPath(); f(); lx.lineWidth = w; lx.strokeStyle = col; lx.stroke() }
   const o = first && job?.type !== 'pin' ? at(v.worldToScreen(M.pin ?? first.p)) : null
   if (o) line(3, '#ff9f0a', () => { lx.moveTo(o.x, o.y); lx.lineTo(t.x, t.y) })
@@ -250,6 +304,11 @@ function abandon() {
   if (job?.type === 'ink' || job?.type === 'aim' || job?.type === 'pin') { M.setLive(null); M.setPin(first?.p ?? null) }
   M.setCross(null); $('loupe').hidden = true
 }
+function stopGesture() {
+  abandon()
+  for (const id of fingers.keys()) if (stage.hasPointerCapture(id)) stage.releasePointerCapture(id)
+  fingers.clear(); job = null; pinch = null; tap = null
+}
 /** 对准用的点：手指移得慢时它走得更慢，方便微调 */
 function creep(p: P, was: P, t: number) {
   const j = job!, d = Math.hypot(p.x - was.x, p.y - was.y), k = Math.max(0.35, Math.min(1, d / Math.max(1, t - (j.last ?? t - 16)) / 0.35)), r = $('cad').getBoundingClientRect()
@@ -275,7 +334,7 @@ function put(c: Hit, exact: boolean) {
   d.at = M.place(d); setFirst(null); keep('lesson', String(++lesson)); M.pick(d); M.add(d); buttons()
 }
 stage.addEventListener('pointerdown', e => {
-  eat(e); if (!opened) return
+  eat(e); if (!opened || !$('busy').hidden) return
   const p = pos(e); fingers.set(e.pointerId, p); try { stage.setPointerCapture(e.pointerId) } catch {}
   if (fingers.size === 2) { abandon(); job = { type: 'pinch', down: p, w: p, moved: true, t: 0 }; pinch = two(); buttons(); return }
   if (fingers.size > 2) return
@@ -285,11 +344,15 @@ stage.addEventListener('pointerdown', e => {
   else {
     const g = M.picked ? M.hit(p) : null, q = first && cad.curView.worldToScreen(first.p)
     if (g && g.m === M.picked) job = { ...base, type: 'grip', grip: g, before: JSON.stringify(g.m) }
-    else if (q && Math.hypot(q.x - p.x, q.y - p.y) < 26) job = { ...base, type: 'pin', to: { x: q.x, y: q.y } }
+    else if (q && Math.hypot(q.x - p.x, q.y - p.y) < 14) job = { ...base, type: 'pin', to: { x: q.x, y: q.y } }
     else job = { ...base, type: tool === 'dim' ? 'poke' : 'pan' }
     if (job.type === 'grip' && (g!.key === 'a' || g!.key === 'b')) { const o = cad.curView.worldToScreen((g!.m as any)[g!.key]); job.to = { x: o.x, y: o.y } }
     clearTimeout(holdTimer)
-    if (job.type === 'poke') holdTimer = window.setTimeout(() => { if (job?.type === 'poke' && !job.moved) { job.type = 'aim'; job.to = fingers.values().next().value!; aim(job.to) } }, HOLD)
+    if (job.type === 'poke') holdTimer = window.setTimeout(() => {
+      if (job?.type !== 'poke' || job.moved) return
+      job.type = 'aim'; job.to = job.down
+      aim(fingers.values().next().value!)
+    }, HOLD)
   }
 }, true)
 stage.addEventListener('pointermove', e => {
@@ -297,7 +360,8 @@ stage.addEventListener('pointermove', e => {
   const p = pos(e), was = fingers.get(e.pointerId)!; fingers.set(e.pointerId, p)
   if (job.type === 'pinch') { if (fingers.size < 2) return; const n = two(); shift(pinch!.mid, n.mid, pinch!.d > 8 ? n.d / pinch!.d : 1); pinch = n; return }
   if (job.type === 'aim') { job.moved = true; creep(p, was, e.timeStamp); aim(p); return }
-  if (!job.moved && Math.hypot(p.x - job.down.x, p.y - job.down.y) < 7) return
+  const slop = job.type === 'poke' && e.pointerType === 'touch' ? 11 : 7
+  if (!job.moved && Math.hypot(p.x - job.down.x, p.y - job.down.y) < slop) return
   if (!job.moved && (job.type === 'pan' || job.type === 'poke')) { clearTimeout(holdTimer); job.type = 'pan'; job.moved = true; shift(job.down, p); return }
   const start = !job.moved; job.moved = true
   if (job.type === 'pan') shift(was, p)
@@ -322,11 +386,11 @@ stage.addEventListener('pointerup', async e => {
     if (j.type === 'pin') { setFirst(c); buttons() } else put(c, true)
   } else if (tool === 'dim' && !j.moved && (j.type === 'poke' || j.type === 'pin' || j.type === 'grip')) {
     // 点到别的数字是选中它；点在选中尺寸的端点上，是从这里接着量
-    let n = first ? null : M.onNumber(p)?.m
-    if (n) { const c = snapAt(p, 12), s = cad.curView.worldToScreen(c.p); if (c.type && !c.line && Math.hypot(s.x - p.x, s.y - p.y) < M.onNumber(p)!.d) n = null } // 数字下面正好有端点，点得更近的算
+    const target = j.down, n = first ? null : M.onNumber(target)?.m
     const g = j.grip, q = g && (g.key === 'a' || g.key === 'b') ? cad.curView.worldToScreen((g.m as any)[g.key]) : null
-    if (n) M.pick(n); else if (!g || (q && Math.hypot(q.x - p.x, q.y - p.y) < 24)) {
-      const c = snapAt(p)
+    if (n && (!g || g.key === 'at')) M.pick(n)
+    else if (!g || (q && Math.hypot(q.x - target.x, q.y - target.y) < 16)) {
+      const c = snapAt(target)
       // 量完点一下空白处，只是取消选中
       if (M.picked && !first && !c.type) M.pick(null); else put(c, false)
     }
@@ -352,17 +416,25 @@ function askText(v = '') {
   return new Promise<string>(k => d.addEventListener('close', () => k(d.returnValue === 'ok' ? a.value.trim() : ''), { once: true }))
 }
 
-// ---------- 折叠、展开、旋转：原来看的那一块留在画面中间 ----------
-let seen: ReturnType<typeof area> | null = null, size = ''
-const track = () => {
-  const r = $('cad').getBoundingClientRect(), now = r.width + 'x' + r.height
-  if (opened && $('busy').hidden) {
-    if (size && now !== size && seen) { const keepView = seen; abandon(); fingers.clear(); job = null; setTimeout(() => { look(keepView); M.redraw() }, 60); setTimeout(() => { look(keepView); seen = keepView; size = now }, 260); size = now; seen = null; return void setTimeout(track, 300) }
-    seen = area()
-  }
-  size = now; requestAnimationFrame(track)
-}
-track()
+// 引擎重算视口的宽高时保留相机中心。图纸区也可能因底栏出现而改变大小。
+let resizeFrame = 0
+new ResizeObserver(() => {
+  const active = job
+  cancelAnimationFrame(resizeFrame)
+  resizeFrame = requestAnimationFrame(() => {
+    const host = $('cad'), v = cad.curView as any
+    const w = host.clientWidth, h = host.clientHeight
+    if (!w || !h) return
+    if (active && job === active) { stopGesture(); buttons() }
+    if (v.width !== w || v.height !== h) v.onWindowResize()
+    if (opened && first && w > 48 && h > 48) {
+      const p = v.worldToScreen(first.p)
+      const ratio = Math.max(1, Math.abs(p.x - w / 2) / (w / 2 - 20), Math.abs(p.y - h / 2) / (h / 2 - 20))
+      if (ratio > 1) { const c = area(); look({ ...c, w: c.w * ratio, h: c.h * ratio }) }
+    }
+    M.redraw()
+  })
+}).observe($('cad'))
 
 // ---------- 启动 ----------
 buttons(); recents()
@@ -374,7 +446,7 @@ sessionStorage.removeItem('next'); localStorage.removeItem('dwg.opening')
 if (direct !== undefined) arrive(direct)
 else if (next) {
   $('busy').hidden = false
-  Promise.all([store.get(next), store.data(next)]).then(([r, buf]) => { if (r && buf) return open(r.name, buf); $('busy').hidden = true })
+  Promise.all([store.get(next), store.data(next)]).then(([r, buf]) => { if (r && buf) return open(r.name, buf, r); $('busy').hidden = true })
 } else if (broke) say(`上次打开「${broke}」时手机内存不够，页面被系统关掉了。\n关掉其他 App 再试一次。`)
 // ---------- 自动更新：回到前台就查，下好后等停在首页时换上，不打断正在看的图 ----------
 $('ver').textContent = '版本 ' + __BUILD__
